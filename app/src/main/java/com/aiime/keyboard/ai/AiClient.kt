@@ -3,6 +3,7 @@ package com.aiime.keyboard.ai
 import com.aiime.keyboard.data.AccountInfo
 import com.aiime.keyboard.Diag
 import com.aiime.keyboard.data.Provider
+import com.aiime.keyboard.data.ProviderType
 import com.aiime.keyboard.data.UsageStats
 import org.json.JSONArray
 import org.json.JSONObject
@@ -40,13 +41,13 @@ object AiClient {
             put("temperature", temperature)
             put("max_tokens", maxTokens)
             put("stream", false)
-            if (isThinkingModel(provider.model)) noThinkingJson(provider).let { extra ->
+            reasoningJson(provider, provider.model, thinking = false)?.let { extra ->
                 extra.keys().forEach { k -> put(k, extra.get(k)) }
             }
         }
         val raw = post(provider.baseUrl.trimEnd('/') + "/chat/completions", provider.apiKey, body.toString())
         Diag.d(
-            "chat: model=${provider.model} thinking=${if (isThinkingModel(provider.model)) "off" else "n/a"}" +
+            "chat: model=${provider.model} thinking=${if (supportsNativeThinking(provider, provider.model)) "off" else "n/a"}" +
                 " bodyLen=${body.toString().length}"
         )
         val json = runCatching { JSONObject(raw) }.getOrElse { throw AiException("返回内容不是 JSON") }
@@ -71,36 +72,70 @@ object AiClient {
      */
     fun isThinkingModel(model: String): Boolean {
         val m = model.lowercase()
-        return m.contains("qwen3") || m.contains("glm-4.5") || m.contains("glm-4.6") ||
-            m.contains("deepseek-r1") || m.contains("reasoner") || m.contains("thinking")
+        return m.contains("qwen3") || m.contains("qwen4") ||
+            m.contains("glm-4.5") || m.contains("glm-4.6") || m.contains("glm-5") ||
+            m.contains("deepseek-r1") || m.contains("mimo") || m.contains("hy4") ||
+            m.contains("muse-glimmer") || m.contains("reasoner") || m.contains("thinking")
     }
 
-    /** 不同服务商的关思考参数不一样，按 baseUrl 判断 */
-    private fun noThinkingJson(provider: Provider): JSONObject {
+    /** AMD 预置和手填 AMD 地址都走同一套参数适配，避免用户改成自定义后失效。 */
+    internal fun isAmd(provider: Provider): Boolean =
+        provider.type == ProviderType.AMD ||
+            provider.baseUrl.contains("developer.amd.com.cn/radeon", ignoreCase = true)
+
+    /**
+     * 模型本身是否支持原生思考开关。AMD 的 DeepSeek-V4 / Gemma / MiniCPM-V
+     * 默认不思考，但显式传参后可以真正打开，不必再走提示词版「先想后答」。
+     */
+    internal fun supportsNativeThinking(provider: Provider, model: String): Boolean {
+        if (isThinkingModel(model)) return true
+        if (!isAmd(provider)) return false
+        val m = model.lowercase()
+        return m.contains("deepseek-v4") || m.contains("gemma-4") ||
+            m.contains("minicpm-v") || m.contains("rocm-handbook")
+    }
+
+    /**
+     * 按服务商生成思考开关参数；null 表示不传，交给服务端默认。
+     *
+     * AMD Token Factory 的网关会丢弃顶层 enable_thinking，必须用 reasoning_effort：
+     * - 关闭：多数模型用 none；GLM-5.3 / Qwen3.8-27B 不接受 none，MiMo / Muse
+     *   传 none 也关不掉，这几类退到 low，至少把思考压到最短。
+     * - 打开：medium 是 AMD 目录里各模型都接受的档位；low 会让 Hy4.1 报 400，
+     *   high 会让 Qwen3.8-27B 报 400，xhigh 会让 GLM-5.3 报 422。
+     * - MiniCPM-V / Gemma-4 是例外，用 chat_template_kwargs.enable_thinking。
+     */
+    internal fun reasoningJson(provider: Provider, model: String, thinking: Boolean): JSONObject? {
+        if (isAmd(provider)) {
+            val m = model.lowercase()
+            return when {
+                m.contains("minicpm-v") || m.contains("gemma-4") -> JSONObject().put(
+                    "chat_template_kwargs",
+                    JSONObject().put("enable_thinking", thinking)
+                )
+                // MiniCPM5-2B 不返回分离思考内容，reasoning_effort 对它不适用。
+                m.contains("minicpm5") -> null
+                thinking -> JSONObject().put("reasoning_effort", "medium")
+                m.contains("glm-5") || m.contains("qwen3.8-27b") ||
+                    m.contains("mimo") || m.contains("muse-glimmer") ->
+                    JSONObject().put("reasoning_effort", "low")
+                supportsNativeThinking(provider, model) ->
+                    JSONObject().put("reasoning_effort", "none")
+                else -> null
+            }
+        }
+        if (!isThinkingModel(model)) return null
         val host = provider.baseUrl.lowercase()
         return when {
             // 智谱：GLM-4.5 起用 thinking.type
             host.contains("bigmodel") -> JSONObject().put(
-                "thinking", JSONObject().put("type", "disabled")
-            )
-            // 硅基流动等 OpenAI 兼容实现：enable_thinking
-            else -> JSONObject().put("enable_thinking", false)
-        }
-    }
-
-    /**
-     * 开启思考的参数。只有确认支持的服务商才显式传：
-     * 网关五花八门，给不认识的端点塞未知字段可能直接 400，那种情况宁可交给服务端默认。
-     */
-    private fun onThinkingJson(provider: Provider): JSONObject? {
-        val host = provider.baseUrl.lowercase()
-        return when {
-            host.contains("bigmodel") -> JSONObject().put(
-                "thinking", JSONObject().put("type", "enabled")
+                "thinking", JSONObject().put("type", if (thinking) "enabled" else "disabled")
             )
             host.contains("siliconflow") || host.contains("dashscope") ->
-                JSONObject().put("enable_thinking", true)
-            // DeepSeek 官方 reasoner、vLLM / Ollama 等默认就吐 reasoning_content，不用传
+                JSONObject().put("enable_thinking", thinking)
+            // 其他 OpenAI 兼容实现关思考常用 enable_thinking；打开时不乱传未知字段，
+            // DeepSeek 官方 reasoner、vLLM / Ollama 等默认就吐 reasoning_content。
+            !thinking -> JSONObject().put("enable_thinking", false)
             else -> null
         }
     }
@@ -136,7 +171,7 @@ object AiClient {
     ): String {
         // 带图片时改用视觉模型：同一个 Key/Base URL，只是模型 ID 不同
         val model = imageModel.ifBlank { provider.model }
-        val nativeThink = isThinkingModel(model)
+        val nativeThink = supportsNativeThinking(provider, model)
         val inlineThink = thinking && !nativeThink
         val sys = if (inlineThink) "$system\n\n$INLINE_THINK_RULE" else system
         val limit = if (inlineThink) maxTokens + 200 else maxTokens
@@ -149,9 +184,8 @@ object AiClient {
             put("temperature", temperature)
             put("max_tokens", limit)
             put("stream", true)
-            if (nativeThink) {
-                val extra = if (thinking) onThinkingJson(provider) else noThinkingJson(provider)
-                extra?.let { e -> e.keys().forEach { k -> put(k, e.get(k)) } }
+            reasoningJson(provider, model, thinking)?.let { extra ->
+                extra.keys().forEach { k -> put(k, extra.get(k)) }
             }
         }
         val url = provider.baseUrl.trimEnd('/') + "/chat/completions"
@@ -180,7 +214,7 @@ object AiClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val err = readAll(conn.errorStream)
-                throw AiException(friendly(code, err))
+                throw AiException(friendly(code, err, conn.getHeaderField("Retry-After")))
             }
 
             val decoder = StreamReader(inlineThink)
@@ -231,11 +265,13 @@ object AiClient {
     fun visionModel(provider: Provider, configured: String = ""): String {
         if (configured.isNotBlank()) return configured.trim()
         val model = provider.model.lowercase()
-        if (listOf("vl", "vision", "4v", "4o", "gemini", "step-1v").any { model.contains(it) }) {
+        if (listOf("vl", "vision", "4v", "4o", "gemini", "step-1v", "deepseek-v4.1", "mimo", "minicpm-v", "gemma-4")
+                .any { model.contains(it) }) {
             return provider.model
         }
         val host = provider.baseUrl.lowercase()
         return when {
+            isAmd(provider) -> "DeepSeek-V4.1-Flash"
             host.contains("bigmodel") -> "glm-4v-flash"
             host.contains("dashscope") -> "qwen-vl-max-latest"
             host.contains("api.openai.com") -> "gpt-4o-mini"
@@ -298,24 +334,43 @@ object AiClient {
         )
     }
 
-    private fun parseAccount(provider: Provider, body: String): AccountInfo? {
+    internal fun parseAccount(provider: Provider, body: String): AccountInfo? {
         val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
         val user = listOf("username", "name", "email", "nickname", "display_name", "displayName")
             .firstNotNullOfOrNull { key -> json.optString(key).takeIf { it.isNotBlank() } }
 
         val balance = parseBalance(json)
         if (user == null && balance == null) return null
-        val available = if (json.has("is_available")) json.optBoolean("is_available", true) else true
+        val amdRemaining = json.optDouble("daily_cost_remaining_usd", Double.NaN)
+        val note = when {
+            !amdRemaining.isNaN() && amdRemaining <= 0.0 -> "今日额度已用完，北京时间 0 点重置"
+            json.has("rpm_limit") -> "限流 ${json.optInt("rpm_limit")} 次/分钟"
+            json.has("is_available") && !json.optBoolean("is_available", true) -> "余额不足"
+            else -> null
+        }
         return AccountInfo(
             providerId = provider.id,
             userName = user,
             balanceText = balance,
             remote = true,
-            note = if (available) null else "余额不足"
+            note = note
         )
     }
 
     private fun parseBalance(json: JSONObject): String? {
+        // AMD Token Factory: daily_cost_*_usd 字段名带 usd，实际单位是每日 pts，
+        // 不是美元，也不是 GPU 积分。优先展示“剩余/上限”，避免误读成余额充值。
+        if (json.has("daily_cost_remaining_usd")) {
+            val remaining = json.optDouble("daily_cost_remaining_usd", Double.NaN)
+            if (!remaining.isNaN()) {
+                val limit = json.optDouble("daily_cost_limit_usd", Double.NaN)
+                return if (!limit.isNaN() && limit > 0.0) {
+                    "今日剩余 ${formatPoints(remaining)}/${formatPoints(limit)} pts"
+                } else {
+                    "今日剩余 ${formatPoints(remaining)} pts"
+                }
+            }
+        }
         // DeepSeek: { is_available, balance_infos: [{ currency, total_balance }] }
         json.optJSONArray("balance_infos")?.let { arr ->
             if (arr.length() > 0) {
@@ -335,6 +390,10 @@ object AiClient {
         }
         return null
     }
+
+    private fun formatPoints(value: Double): String =
+        if (value == value.toLong().toDouble()) value.toLong().toString()
+        else String.format("%.4f", value).trimEnd('0').trimEnd('.')
 
     private fun formatMoney(currency: String, value: String): String {
         val symbol = when (currency.uppercase()) {
@@ -376,7 +435,7 @@ object AiClient {
             val text = readAll(if (code in 200..299) conn.inputStream else conn.errorStream)
             if (code !in 200..299) {
                 Diag.d("HTTP $code ${text.take(300)}")
-                throw AiException(friendly(code, text))
+                throw AiException(friendly(code, text, conn.getHeaderField("Retry-After")))
             }
             Diag.d("HTTP $code ${text.length} chars")
             return text
@@ -400,17 +459,24 @@ object AiClient {
         return BufferedReader(stream.reader(Charsets.UTF_8)).use { it.readText() }
     }
 
-    private fun friendly(code: Int, body: String): String {
+    internal fun friendly(code: Int, body: String, retryAfter: String? = null): String {
         val detail = runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+            val root = JSONObject(body)
+            root.optJSONObject("error")?.optString("message").orEmpty()
+                .ifBlank { root.optJSONObject("detail")?.optString("message").orEmpty() }
+                .ifBlank { root.optString("message") }
+                .ifBlank { root.optString("detail") }
         }.getOrDefault("")
         val suffix = if (detail.isBlank()) "" else "：$detail"
+        val retry = retryAfter?.trim()?.takeIf { it.isNotBlank() }?.let {
+            if (it.all(Char::isDigit)) "，约 $it 秒后再试" else "，Retry-After: $it"
+        }.orEmpty()
         return when (code) {
             400 -> "请求参数有误$suffix"
             401, 403 -> "API Key 无效或无权限$suffix"
             402 -> "账户余额不足$suffix"
             404 -> "接口不存在，请检查 Base URL 是否需要带 /v1$suffix"
-            429 -> "请求过于频繁，请稍后重试$suffix"
+            429 -> "请求过于频繁$retry$suffix"
             in 500..599 -> "服务端异常（$code）$suffix"
             else -> "请求失败（$code）$suffix"
         }

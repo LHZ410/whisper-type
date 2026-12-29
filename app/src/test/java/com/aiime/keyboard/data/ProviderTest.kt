@@ -50,6 +50,16 @@ class ProviderTest {
     }
 
     @Test
+    fun `AMD预置默认不思考模型且无语音识别`() {
+        assertEquals(ProviderType.AMD, ProviderType.of("AMD"))
+        assertEquals("https://developer.amd.com.cn/radeon/api/v1", ProviderType.AMD.defaultBase)
+        assertEquals("DeepSeek-V4-Flash", ProviderType.AMD.defaultModel)
+        assertEquals("/usage", ProviderType.AMD.balancePath)
+        assertTrue(ProviderType.AMD.free)
+        assertFalse(Provider(type = ProviderType.AMD, apiKey = "rc-1").asrReady)
+    }
+
+    @Test
     fun `展示用缩写与Key尾号`() {
         val p = Provider(name = "超级长名字测试", apiKey = "sk-123456")
         assertEquals("超级长名字测", p.shortName)

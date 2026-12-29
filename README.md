@@ -36,7 +36,7 @@ Android AI 输入法：读屏理解当前对话 → 大模型生成多条回复 
 | AI 回复建议 | 键盘弹出后自动读屏生成（可在首页关闭），点「生成回复」展开竖排整行卡片（2–4 条，默认 3 条），点一下整句插入输入框；长按可复制，或让 AI 改写（更短 / 更正式 / 换个说法） |
 | 两种输入形态 | 键盘模式直接打字；点「生成回复」切到建议卡片，卡片模式点「切回键盘」返回。生成中显示进度，也可点「换一批」重新生成 |
 | 读屏理解上下文 | 无障碍服务按屏幕顺序取当前界面文字，自动定位聊天列表容器，过滤时间/按钮等噪声；微信 8.0.52+ 对无障碍隐藏界面文字时，Android 11+ 会自动用系统截图 + 本地 ML Kit OCR 兜底（截图只在本机识别，不上传） |
-| 多账号 | 共 21 个通道类型：内置「默认 AI」（智谱 GLM Flash，带内置额度）与免 Key 的「试用 AI」（公共通道、限速）；另有智谱、DeepSeek、豆包（火山方舟）、通义、Kimi、MiniMax、混元、文心、星火、阶跃、硅基流动、魔搭、OpenRouter、Groq、OpenAI、Gemini、Ollama、WorkBuddy、自定义（OpenAI 兼容），可同时配置多个、随时切换 |
+| 多账号 | 共 22 个通道类型：内置「默认 AI」（智谱 GLM Flash，带内置额度）与免 Key 的「试用 AI」（公共通道、限速）；另有智谱、DeepSeek、豆包（火山方舟）、通义、Kimi、MiniMax、混元、文心、星火、阶跃、AMD Token Factory、硅基流动、魔搭、OpenRouter、Groq、OpenAI、Gemini、Ollama、WorkBuddy、自定义（OpenAI 兼容），可同时配置多个、随时切换 |
 | 模型目录 | 按「默认 / 国内 / 海外 / 聚合·本地 / 自定义」分组，免费档有标签和筛选；装好即有默认通道，模型名、Base URL、语音模型都可改 |
 | 账号信息 | DeepSeek 走 `/user/balance`、OpenRouter 走 `/credits`，自定义端点兼容 `/me`（`username`/`balance`/`points` 等字段）；其余服务显示本地调用次数与模型名（官方未开放余额接口） |
 | 生成控制 | 建议条数 2–4、语气（自然/简洁/热情/幽默）、「显示键盘时自动生成」开关；另有上屏后联想（3–6 条，会记住选词习惯） |
@@ -79,6 +79,7 @@ Android AI 输入法：读屏理解当前对话 → 大模型生成多条回复 
 | 豆包 · 火山方舟 | `https://ark.cn-beijing.volces.com/api/v3` | `ep-xxxxxxxx` 或 `doubao-1.5-pro-32k-250115` | 需在方舟控制台开通接入点 |
 | 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen3-8B` | 语音识别默认 XingChenASR，部分模型免费 |
 | WorkBuddy | 仅企业开放平台提供 | 控制台给出的 model ID | 个人版不对外提供 API Key；个人使用请选 DeepSeek / 智谱 / 豆包等 |
+| AMD Token Factory | `https://developer.amd.com.cn/radeon/api/v1` | `DeepSeek-V4-Flash` | 每日免费 pts；默认不思考；无 ASR，语音用离线识别或其他通道 |
 | 自定义 | 任意 | 任意 | 中转站 / 本地 Ollama 反代 |
 
 > Base URL 填到版本号为止（`/v1`、`/api/v3`），应用自动拼 `/chat/completions`。
@@ -92,7 +93,7 @@ app/src/main/java/com/aiime/keyboard/
 ├── MainActivity.kt              首页：启用状态 / 账号卡片 / 偏好
 ├── OnboardingActivity.kt        首次启动引导：4 张可滑动的功能图 + 开始使用
 ├── SettingsActivity.kt          设置：模型、语音、手写、方案、外观、联想、反馈等
-├── VendorPickerActivity.kt      模型服务商目录（21 个通道类型，分组 + 免费标签）
+├── VendorPickerActivity.kt      模型服务商目录（22 个通道类型，分组 + 免费标签）
 ├── ProviderEditActivity.kt      账号编辑 + 连接测试
 ├── ImagePickActivity.kt         问 AI 附图：相册选图中转
 ├── ProcessTextActivity.kt       系统分享文本入口

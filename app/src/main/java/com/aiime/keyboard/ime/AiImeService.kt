@@ -1866,11 +1866,14 @@ class AiImeService : InputMethodService() {
         override fun enabled(): Boolean =
             Prefs.smartCompose && !secureInput && Prefs.activeProvider()?.ready == true
 
-        override fun minIntervalMs(): Long =
-            // 试用通道同一 IP 45 秒才放一次，按 4 秒去问只会每次拿到 402；
-            // 自己的 Key 没有这个限制，保持跟手
-            if (Prefs.activeProvider()?.type == ProviderType.TRIAL) 45_000L
-            else SmartCompose.MIN_INTERVAL_MS
+        override fun minIntervalMs(): Long = when (Prefs.activeProvider()?.type) {
+            // 试用通道同一 IP 45 秒才放一次，按 4 秒去问只会每次拿到 402
+            ProviderType.TRIAL -> 45_000L
+            // AMD 典型账号限流 20 次/分钟；边打边补全若仍按 4 秒问，
+            // 再叠加自动生成回复和手动换一批，很容易撞 429。12 秒一问更稳。
+            ProviderType.AMD -> 12_000L
+            else -> SmartCompose.MIN_INTERVAL_MS
+        }
 
         override fun contextBefore(): String {
             val before = runCatching {

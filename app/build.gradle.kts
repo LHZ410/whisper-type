@@ -105,8 +105,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // 发版只改这两个数字：versionCode 必须递增，否则老版本收不到更新提示
-        versionCode = 20
-        versionName = "1.3.2"
+        versionCode = 21
+        versionName = "1.3.2-amd.1"
         resourceConfigurations += listOf("zh", "en")
 
         // 只保留 arm64：离线语音的 sherpa-onnx so（23MB）+ ML Kit OCR so（10MB）
@@ -129,14 +129,14 @@ android {
         // 第一源为仓库内静态 update.json（raw 直链，不占 API 配额）；
         // 第二源为发行版 API 兜底。别只用 api/v5/releases/latest：
         // Gitee 匿名 API 限流 60 次/小时，超限返回 403，客户端会静默收不到更新提示。
-        // UPDATE_MANIFEST_URL=https://gitee.com/junjie2048/whisper-type/raw/master/update.json;https://gitee.com/api/v5/repos/junjie2048/whisper-type/releases/latest
+        // UPDATE_MANIFEST_URL=https://raw.githubusercontent.com/LHZ410/whisper-type/master/update.json;https://api.github.com/repos/LHZ410/whisper-type/releases/latest
         //
         // 注意：私有仓库的发行版接口匿名读不到（要 token，而 token 打进 APK 等于公开），
         // 所以仓库是公开的——源码、发行版、apk 都放在同一个仓库里。
         buildConfigField(
             "String",
             "UPDATE_MANIFEST_URL",
-            "\"${cfg("UPDATE_MANIFEST_URL", "https://gitee.com/junjie2048/whisper-type/raw/master/update.json;https://gitee.com/api/v5/repos/junjie2048/whisper-type/releases/latest")}\""
+            "\"${cfg("UPDATE_MANIFEST_URL", "https://raw.githubusercontent.com/LHZ410/whisper-type/master/update.json;https://api.github.com/repos/LHZ410/whisper-type/releases/latest")}\""
         )
     }
 
