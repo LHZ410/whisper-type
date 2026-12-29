@@ -136,6 +136,7 @@
 | Kimi | `https://api.moonshot.cn/v1` | `kimi-k2.6` | `/users/me/balance` |
 | 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen3-8B` | `/user/info` |
 | OpenRouter | `https://openrouter.ai/api/v1` | `openrouter/free` | `/credits` |
+| AMD Token Factory | `https://developer.amd.com.cn/radeon/api/v1` | `DeepSeek-V4-Flash` | `/usage` ✅（pts） |
 | 本地 Ollama | `http://127.0.0.1:11434/v1` | `qwen3:8b` | 无 |
 
 优先级：**智谱免费 Flash 做默认**（新用户零配置可用）→ 用户填自己的 DeepSeek Key 升级质量 → 失败自动回落到本地/备用。
@@ -319,3 +320,10 @@ AI_BUILTIN_KEY=<你的智谱 Key>
 - Key 还是明文存 `SharedPreferences`，上架前要换 `EncryptedSharedPreferences`
 - 没有失败自动换线路（只有「返回 null 就提示」）。要做得再稳，需要在 `AiClient` 外层加一次重试到备用账号
 - 余额接口只有 DeepSeek / OpenRouter 有，其他家显示本地调用次数
+
+
+### 9.10 AMD Token Factory 适配
+
+AMD 已作为国内直连预置加入服务商目录，默认模型 `DeepSeek-V4-Flash`（默认不思考、pts 消耗低，适合回复生成）。用量走 `GET /usage`，返回字段虽名为 `daily_cost_*_usd`，实际单位是每日 pts，界面按“今日剩余 X/Y pts”展示。
+
+思考参数不能沿用顶层 `enable_thinking`（AMD 网关会丢弃）：`AiClient.reasoningJson` 对 AMD 统一发送 `reasoning_effort`，关闭时多数模型用 `none`，GLM-5.3 / Qwen3.8-27B / MiMo / Muse-Glimmer 退到 `low`，打开时用各模型都接受的 `medium`；MiniCPM-V / Gemma-4 改用 `chat_template_kwargs.enable_thinking`。AMD 通道的边打边补全最小间隔放宽到 12 秒，避免叠加自动生成后撞账号限流。AMD 无 ASR 模型，语音识别继续用离线 SenseVoice 或其他通道；Key 只能由每个用户填自己的，不能内置或共享。

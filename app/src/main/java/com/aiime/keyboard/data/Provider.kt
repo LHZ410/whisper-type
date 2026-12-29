@@ -197,6 +197,19 @@ enum class ProviderType(
         site = "https://platform.stepfun.com/",
         keyPage = "https://platform.stepfun.com/interface-key"
     ),
+    AMD(
+        label = "AMD Token Factory",
+        defaultName = "AMD",
+        defaultBase = "https://developer.amd.com.cn/radeon/api/v1",
+        defaultModel = "DeepSeek-V4-Flash",
+        balancePath = "/usage",
+        hint = "AMD 中国站免费托管模型，每日 pts 额度北京时间 0 点重置，不消耗 GPU 积分。\n默认 DeepSeek-V4-Flash 不思考、适合输入法秒回；Key 只能本人使用。无语音识别模型，语音请用离线识别或其他通道。",
+        group = VendorGroup.CN,
+        free = true,
+        price = "每日免费 pts · 限流",
+        site = "https://developer.amd.com.cn/radeon/tokenfactory",
+        keyPage = "https://developer.amd.com.cn/radeon/tokenfactory"
+    ),
     SILICON(
         label = "硅基流动 SiliconFlow",
         defaultName = "硅基流动",
