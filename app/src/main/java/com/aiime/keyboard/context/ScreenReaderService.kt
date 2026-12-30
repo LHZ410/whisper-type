@@ -82,13 +82,33 @@ class ScreenReaderService : AccessibilityService() {
      * 读屏拿不到文字时的第二条路：截当前屏，在本地认字。
      * 只在真的读不到时才走，正常应用（QQ、设置页）不截图。
      */
+    /** OCR 连续失败次数（同一应用内累计，成功或换应用清零），上限见 [OCR_MAX_RETRIES] */
+    private var ocrFailures = 0
+    private var ocrFailurePkg: String? = null
+
     private fun ocrFallback(pkg: String, label: String) {
         // 安全输入模式下绝不截图 OCR（密码/验证码界面不能进 OCR）
         if (AiImeService.secureInput) return
         // 面板（工具/上下文/账号/问 AI）画在输入法窗口里，截图会把面板自己的字当成聊天内容
         if (AiImeService.overlayOpen) return
-        ScreenOcr.capture(this, pkg) { lines ->
-            if (lines.isEmpty()) return@capture
+        if (ocrFailurePkg != pkg) {
+            ocrFailurePkg = pkg
+            ocrFailures = 0
+        }
+        val launched = ScreenOcr.capture(this, pkg) { lines ->
+            if (lines.isEmpty()) {
+                // 键盘刚弹出时聊天区可能还没画完、或截图被节流挡下，一次失败不算数：
+                // 隔一会儿自动重试几次，成功后上下文监听会触发自动生成。
+                ocrFailures++
+                if (ocrFailures <= OCR_MAX_RETRIES && AiImeService.isVisible &&
+                    !AiImeService.overlayOpen && !ScreenContextStore.screenshotBlocked
+                ) {
+                    Diag.d("ocr retry $ocrFailures pkg=$pkg")
+                    handler.postDelayed({ scan() }, OCR_RETRY_DELAY_MS)
+                }
+                return@capture
+            }
+            ocrFailures = 0
             ScreenContextStore.update(
                 ScreenContext(
                     packageName = pkg,
@@ -98,9 +118,18 @@ class ScreenReaderService : AccessibilityService() {
                 )
             )
         }
+        // 被节流/并发挡下时 capture 返回 false 且不会回调，同样安排一次重试，
+        // 否则键盘弹出后那两次补扫都可能撞在节流窗里，OCR 永远不跑。
+        if (!launched && ocrFailures < OCR_MAX_RETRIES) {
+            handler.postDelayed({ scan() }, OCR_RETRY_DELAY_MS)
+        }
     }
 
     companion object {
+        /** OCR 失败后自动重试的次数上限（每次间隔 [OCR_RETRY_DELAY_MS]，需大于 OCR 节流窗） */
+        private const val OCR_MAX_RETRIES = 3
+        private const val OCR_RETRY_DELAY_MS = 2200L
+
         /** 系统没有公开这个 action 常量，但各家 ROM 都认 */
         const val ACTION_ACCESSIBILITY_DETAILS = "android.settings.ACCESSIBILITY_DETAILS_SETTINGS"
 

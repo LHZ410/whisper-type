@@ -15,7 +15,10 @@ import com.aiime.keyboard.ai.AiException
 import com.aiime.keyboard.ai.AppScene
 import com.aiime.keyboard.ai.ReplyEngine
 import com.aiime.keyboard.ai.ScenePolicy
+import android.os.Handler
+import android.os.Looper
 import com.aiime.keyboard.context.ScreenContextStore
+import com.aiime.keyboard.context.ScreenReaderService
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.theme.SkinDrawables
 import com.aiime.keyboard.theme.SkinPalette
@@ -67,6 +70,26 @@ class SuggestionController(
     var suggestions: List<String> = emptyList()
         private set
 
+    private val handler = Handler(Looper.getMainLooper())
+
+    /** 等截图 OCR 把上下文送进来（最多约 7 秒），到了就生成，超时按无上下文生成并提示。 */
+    private fun waitForOcrThenGenerate(attemptsLeft: Int) {
+        handler.postDelayed({
+            when {
+                ScreenContextStore.current != null ->
+                    generate(manual = true, skipAccessCheck = true)
+                attemptsLeft > 0 -> waitForOcrThenGenerate(attemptsLeft - 1)
+                else -> {
+                    val blocked = ScreenContextStore.lastEmptyLabel
+                    if (blocked != null) {
+                        host.toast(host.string(R.string.kb_context_blocked_toast, blocked))
+                    }
+                    generate(manual = true, skipAccessCheck = true)
+                }
+            }
+        }, 2200)
+    }
+
     /** 换会话 / 清空上下文时调用 */
     fun reset() {
         suggestions = emptyList()
@@ -95,6 +118,14 @@ class SuggestionController(
             }
             if (ScreenContextStore.current == null) {
                 val blocked = ScreenContextStore.lastEmptyLabel
+                if (blocked != null && !ScreenContextStore.screenshotBlocked) {
+                    // 微信这类藏节点树的应用靠截图 OCR 拿上下文，手动点生成时
+                    // 先触发一次扫描并等结果，拿到就直接生成，不让用户干等或误判读不到。
+                    placeholder(host.string(R.string.kb_ocr_waiting, blocked))
+                    ScreenReaderService.requestScan(0)
+                    waitForOcrThenGenerate(attemptsLeft = 3)
+                    return
+                }
                 host.toast(
                     if (blocked != null) host.string(R.string.kb_context_blocked_toast, blocked)
                     else host.string(R.string.kb_need_context)
