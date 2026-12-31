@@ -70,9 +70,8 @@ object ZhipuVisionOcr {
             conn.setRequestProperty("Accept", "application/json")
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
-            val text = BufferedReader(
-                (if (code in 200..299) conn.inputStream else conn.errorStream).reader(Charsets.UTF_8)
-            ).use { it.readText() }
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use(BufferedReader::readText).orEmpty()
             if (code !in 200..299) throw AiException(friendly(code, text))
             text
         } catch (e: AiException) {
@@ -87,13 +86,12 @@ object ZhipuVisionOcr {
             runCatching { conn.disconnect() }
         }
 
-        val content = runCatching { JSONObject(raw) }
+        val message = runCatching { JSONObject(raw) }
             .getOrElse { throw AiException("返回内容不是 JSON") }
             .optJSONArray("choices")
             ?.optJSONObject(0)
             ?.optJSONObject("message")
-            ?.optString("content")
-            .orEmpty()
+        val content = optText(message, "content")
         UsageStats.record(provider.id)
         clean(content)
     }
@@ -110,7 +108,7 @@ object ZhipuVisionOcr {
 
     private fun friendly(code: Int, body: String): String {
         val detail = runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+            optText(JSONObject(body).optJSONObject("error"), "message")
         }.getOrDefault("")
         val suffix = if (detail.isBlank()) "" else "：$detail"
         return when {

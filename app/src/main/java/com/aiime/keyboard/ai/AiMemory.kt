@@ -20,7 +20,7 @@ data class AiTurn(
 
     companion object {
         fun fromJson(o: JSONObject): AiTurn =
-            AiTurn(o.optString("role"), o.optString("content"))
+            AiTurn(optText(o, "role"), optText(o, "content"))
     }
 }
 

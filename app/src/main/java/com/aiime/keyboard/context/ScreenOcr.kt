@@ -6,11 +6,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
 import com.aiime.keyboard.ime.AiImeService
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 截图 + 本地 OCR 兜底。
@@ -40,6 +42,9 @@ object ScreenOcr {
     @Volatile
     private var lastAt = 0L
 
+    @Volatile
+    private var timeoutTask: Runnable? = null
+
     val supported: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
     /**
@@ -62,36 +67,65 @@ object ScreenOcr {
         inFlight = true
         lastAt = now
 
+        val finished = AtomicBoolean(false)
+        val timeoutRunnable = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                timeoutTask = null
+                inFlight = false
+            }
+        }
+        timeoutTask = timeoutRunnable
+        val finishCapture = {
+            if (finished.compareAndSet(false, true)) {
+                main.removeCallbacks(timeoutRunnable)
+                if (timeoutTask === timeoutRunnable) timeoutTask = null
+                inFlight = false
+            }
+        }
+
         val callback = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                 ScreenContextStore.screenshotBlocked = false
-                val wrapped = runCatching {
-                    result.hardwareBuffer?.let { buf ->
-                        Bitmap.wrapHardwareBuffer(buf, result.colorSpace)
+                var bitmap: Bitmap? = null
+                var cropped: Bitmap? = null
+                var handedToRecognize = false
+                try {
+                    val wrapped = runCatching {
+                        Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                    }.getOrNull()
+                    // HardwareBuffer 拿到后必须立刻还回去，否则截图管道会被拖住
+                    runCatching { result.hardwareBuffer.close() }
+                    bitmap = try {
+                        wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                    } finally {
+                        // wrap 出来的只读共享位图，复制成可变图后立即释放，避免屏幕像素长期驻留内存
+                        wrapped?.recycle()
                     }
-                }.getOrNull()
-                // HardwareBuffer 拿到后必须立刻还回去，否则截图管道会被拖住
-                runCatching { result.hardwareBuffer?.close() }
-                val bitmap = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                // wrap 出来的只读共享位图，复制成可变图后立即释放，避免屏幕像素长期驻留内存
-                wrapped?.recycle()
-                if (bitmap == null) {
-                    Diag.d("ocr screenshot empty pkg=$pkg")
-                    inFlight = false
-                    return
+                    if (bitmap == null) {
+                        if (BuildConfig.DEBUG) Diag.d("ocr screenshot empty pkg=$pkg")
+                        return
+                    }
+                    cropped = cropChatArea(service, bitmap)
+                    bitmap = null
+                    handedToRecognize = recognize(cropped, pkg, onLines, finishCapture)
+                } finally {
+                    if (bitmap != null && !bitmap.isRecycled) bitmap.recycle()
+                    if (!handedToRecognize) {
+                        if (cropped != null && !cropped.isRecycled) cropped.recycle()
+                        finishCapture()
+                    }
                 }
-                recognize(cropChatArea(service, bitmap), pkg, onLines)
             }
 
             override fun onFailure(errorCode: Int) {
-                Diag.d("ocr screenshot failed pkg=$pkg code=$errorCode")
+                if (BuildConfig.DEBUG) Diag.d("ocr screenshot failed pkg=$pkg code=$errorCode")
                 // 4 = ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS：系统没给截图能力，
                 // 多半是应用更新后无障碍服务没重新绑定，需要用户关一次再开
                 if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS) {
                     ScreenContextStore.screenshotBlocked = true
                     ScreenContextStore.statusListener?.invoke()
                 }
-                inFlight = false
+                finishCapture()
             }
         }
 
@@ -105,10 +139,11 @@ object ScreenOcr {
             }
         }.isSuccess
 
-        if (!launched) inFlight = false
-        if (launched) {
+        if (!launched) {
+            finishCapture()
+        } else {
             // 回调万一不来（ROM 丢弃截图请求）不能把 OCR 永久卡死，超时就解锁
-            main.postDelayed({ inFlight = false }, 8000)
+            main.postDelayed(timeoutRunnable, 8000)
         }
         return launched
     }
@@ -126,34 +161,51 @@ object ScreenOcr {
             .takeIf { it in (top + 1) until src.height }
             ?: src.height
         if (top <= 0 && bottom >= src.height) return src
-        return runCatching {
+        val cropped = runCatching {
             Bitmap.createBitmap(src, 0, top, src.width, bottom - top)
         }.getOrDefault(src)
+        if (cropped !== src) src.recycle()
+        return cropped
     }
 
     private fun recognize(
         bitmap: Bitmap,
         pkg: String,
-        onLines: (List<String>) -> Unit
-    ) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { result ->
-                val raw = result.textBlocks
-                    .flatMap { it.lines }
-                    .map { it.text.trim() }
-                    .filter { it.isNotEmpty() }
-                val lines = ScreenTextExtractor.cleanOcrLines(raw, ScreenContextStore.draftHint)
-                Diag.d("ocr pkg=$pkg raw=${raw.size} kept=${lines.size} tail=${lines.takeLast(3)}")
-                onLines(lines)
-                inFlight = false
-                // 屏幕像素只用这一次，识别完立即释放
-                bitmap.recycle()
-            }
-            .addOnFailureListener { e ->
-                Diag.e("ocr recognize failed pkg=$pkg", e)
-                inFlight = false
-                bitmap.recycle()
-            }
+        onLines: (List<String>) -> Unit,
+        onDone: () -> Unit
+    ): Boolean {
+        return try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { result ->
+                    try {
+                        val raw = result.textBlocks
+                            .flatMap { it.lines }
+                            .map { it.text.trim() }
+                            .filter { it.isNotEmpty() }
+                        val lines = ScreenTextExtractor.cleanOcrLines(raw, ScreenContextStore.draftHint)
+                        if (BuildConfig.DEBUG) {
+                            Diag.d("ocr pkg=$pkg raw=${raw.size} kept=${lines.size} tail=${lines.takeLast(3)}")
+                        }
+                        onLines(lines)
+                    } finally {
+                        // 屏幕像素只用这一次，识别完立即释放
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        onDone()
+                    }
+                }
+                .addOnFailureListener { e ->
+                    try {
+                        Diag.e("ocr recognize failed pkg=$pkg", e)
+                    } finally {
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                        onDone()
+                    }
+                }
+            true
+        } catch (e: Exception) {
+            Diag.e("ocr recognize threw pkg=$pkg", e)
+            false
+        }
     }
 }

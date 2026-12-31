@@ -8,17 +8,23 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import kotlin.math.sqrt
 
 /**
@@ -49,6 +55,9 @@ object OfflineAsr {
     private const val BASE_URL =
         "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
 
+    private val CONTENT_RANGE_REGEX =
+        Regex("^bytes\\s+(\\d+)-(\\d+|\\*)/(\\d+|\\*)$", RegexOption.IGNORE_CASE)
+
     private val FILES = listOf(
         ModelFile(
             "model.int8.onnx", 239_233_841L,
@@ -68,14 +77,19 @@ object OfflineAsr {
         listOf(File(context.filesDir, "offline-asr/whisper-base"))
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val downloadMutex = Mutex()
 
+    @Volatile
     private var downloadJob: Job? = null
+
+    @Volatile
+    private var activeConn: HttpURLConnection? = null
 
     /** 下载进度回调：(0~100, 当前文件名)；由设置页注册，UI 线程更新 */
     @Volatile
     var onProgress: ((Int, String) -> Unit)? = null
 
-    /** 下载结果回调：成功/失败/取消都会回调一次，方便页面重绘 */
+    /** 下载结果回调：成功/失败都会回调一次，取消不回调 */
     @Volatile
     var onFinished: ((Boolean, String) -> Unit)? = null
 
@@ -103,23 +117,33 @@ object OfflineAsr {
      * 下载/补齐模型。支持断点续传（.part 文件保留），下载完校验大小和 SHA-256。
      * 用 App context，离开设置页也不会被 Activity 生命周期打断。
      */
+    @Synchronized
     fun download(context: Context) {
         if (downloadJob?.isActive == true) return
         val app = context.applicationContext
         downloading = true
         downloadJob = scope.launch(Dispatchers.IO) {
+            val myJob = currentCoroutineContext()[Job]
             var ok = false
+            var cancelled = false
             var message = ""
             try {
-                val dir = modelDir(app)
-                dir.mkdirs()
-                FILES.forEachIndexed { index, spec ->
-                    downloadOne(dir, spec, index)
+                downloadMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    val dir = modelDir(app)
+                    dir.mkdirs()
+                    FILES.forEachIndexed { index, spec ->
+                        currentCoroutineContext().ensureActive()
+                        downloadOne(dir, spec, index)
+                    }
+                    // 模型换过，旧目录留着白占 160MB
+                    legacyModelDirs(app).forEach { runCatching { it.deleteRecursively() } }
+                    ok = true
+                    Diag.d("offline asr: model ready at ${dir.path}")
                 }
-                // 模型换过，旧目录留着白占 160MB
-                legacyModelDirs(app).forEach { runCatching { it.deleteRecursively() } }
-                ok = true
-                Diag.d("offline asr: model ready at ${dir.path}")
+            } catch (e: CancellationException) {
+                cancelled = true
+                throw e
             } catch (e: Exception) {
                 message = when (e) {
                     is IOException -> "下载失败：${e.message ?: "网络中断"}"
@@ -127,21 +151,31 @@ object OfflineAsr {
                 }
                 Diag.e("offline asr download failed: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
-                downloading = false
-                onProgress?.invoke(if (ok) 100 else -1, "")
-                onFinished?.invoke(ok, message)
+                val isCurrent = synchronized(this@OfflineAsr) {
+                    if (downloadJob === myJob) {
+                        downloadJob = null
+                        downloading = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!cancelled && isCurrent) {
+                    onProgress?.invoke(if (ok) 100 else -1, "")
+                    onFinished?.invoke(ok, message)
+                }
             }
         }
     }
 
-    private fun downloadOne(dir: File, spec: ModelFile, index: Int) {
+    private suspend fun downloadOne(dir: File, spec: ModelFile, index: Int) {
         val target = File(dir, spec.name)
         if (target.exists() && target.length() == spec.size && sha256Matches(target, spec.sha256)) {
             onProgress?.invoke(100, spec.name)
             return
         }
         val tmp = File(dir, spec.name + ".part")
-        val resumeFrom = if (tmp.exists() && tmp.length() in 1 until spec.size && !sha256Matches(target, spec.sha256)) {
+        val resumeFrom = if (tmp.exists() && tmp.length() in 1 until spec.size) {
             tmp.length()
         } else {
             if (tmp.exists()) tmp.delete()
@@ -152,21 +186,48 @@ object OfflineAsr {
         conn.readTimeout = 60_000
         conn.instanceFollowRedirects = true
         if (resumeFrom > 0) conn.setRequestProperty("Range", "bytes=$resumeFrom-")
+        activeConn = conn
         try {
+            currentCoroutineContext().ensureActive()
             val code = conn.responseCode
+            if (code == 416) {
+                tmp.delete()
+                throw IOException("断点已失效，已清理临时文件，请重试（${spec.name}）")
+            }
             if (code !in 200..299) throw IOException("HTTP $code（${spec.name}）")
-            val append = resumeFrom > 0 && code == 206
-            var written = if (append) resumeFrom else 0L
+            val append: Boolean
+            var written: Long
+            if (code == 206) {
+                val rangeStart = parseContentRangeStart(conn.getHeaderField("Content-Range"))
+                when {
+                    resumeFrom > 0 && rangeStart == resumeFrom -> {
+                        append = true
+                        written = resumeFrom
+                    }
+                    rangeStart == 0L -> {
+                        append = false
+                        written = 0L
+                    }
+                    else -> {
+                        tmp.delete()
+                        throw IOException("断点续传响应异常，已清理临时文件，请重试（${spec.name}）")
+                    }
+                }
+            } else {
+                append = false
+                written = 0L
+            }
             var lastPercent = -1
             conn.inputStream.use { input ->
                 FileOutputStream(tmp, append).use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val n = input.read(buf)
                         if (n < 0) break
                         out.write(buf, 0, n)
                         written += n
-                        // 三个文件总进度：前面的文件已占满，当前文件按比例折算
+                        // 两个文件总进度：前面的文件已占满，当前文件按比例折算
                         val percent = ((index + written.toFloat() / spec.size) * 100 / FILES.size).toInt()
                             .coerceIn(0, 99)
                         if (percent != lastPercent) {
@@ -176,6 +237,7 @@ object OfflineAsr {
                     }
                 }
             }
+            currentCoroutineContext().ensureActive()
             if (written != spec.size || !sha256Matches(tmp, spec.sha256)) {
                 throw IOException("${spec.name} 校验不通过，已删除，请重试")
             }
@@ -184,35 +246,52 @@ object OfflineAsr {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             // 保留 .part 以便下次续传；只有校验失败才删掉重来
             if (e is IOException && e.message?.contains("校验") == true) tmp.delete()
             throw e
         } finally {
+            if (activeConn === conn) activeConn = null
             conn.disconnect()
         }
     }
 
-    private fun sha256Matches(file: File, expected: String): Boolean {
+    private fun parseContentRangeStart(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val match = CONTENT_RANGE_REGEX.matchEntire(header.trim()) ?: return null
+        return match.groupValues[1].toLongOrNull()
+    }
+
+    private suspend fun sha256Matches(file: File, expected: String): Boolean {
         if (expected.isBlank() || !file.exists()) return false
         val actual = MessageDigest.getInstance("SHA-256").let { md ->
             file.inputStream().use { input ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val n = input.read(buf)
                     if (n < 0) break
                     md.update(buf, 0, n)
                 }
             }
-            md.digest().joinToString("") { "%02x".format(it) }
+            md.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
         }
         return actual.equals(expected, ignoreCase = true)
     }
 
+    @Synchronized
     fun cancelDownload() {
-        downloadJob?.cancel()
+        val job = downloadJob
+        val conn = activeConn
         downloadJob = null
+        activeConn = null
         downloading = false
+        job?.cancel()
+        if (conn != null) {
+            scope.launch(Dispatchers.IO) { runCatching { conn.disconnect() } }
+        }
     }
 
     /** 删除模型：只在设置页主动点「删除」时调用，目录是应用私有的 */

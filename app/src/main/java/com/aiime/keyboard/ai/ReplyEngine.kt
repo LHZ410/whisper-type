@@ -1,7 +1,8 @@
 package com.aiime.keyboard.ai
 
-import com.aiime.keyboard.context.ScreenContext
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
+import com.aiime.keyboard.context.ScreenContext
 import com.aiime.keyboard.data.Provider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -59,9 +60,11 @@ object ReplyEngine {
             appendLine("5. 不要编造具体的时间、金额、地址等事实。")
             append("只输出 JSON 数组，例如 [\"好的\",\"我看看\",\"稍等我确认下\"]")
         }
-        Diag.d("prompt ${prompt.length} chars: " + prompt.replace("\n", " ⏎ ").take(400))
+        if (BuildConfig.DEBUG) {
+            Diag.d("prompt ${prompt.length} chars: " + prompt.replace("\n", " ⏎ ").take(400))
+        }
         val raw = AiClient.chat(provider, SYSTEM, prompt, maxTokens = 500, temperature = 0.85)
-        Diag.d("raw: " + raw.take(300))
+        if (BuildConfig.DEBUG) Diag.d("raw: " + raw.take(300))
         parse(raw, count)
     }
 
@@ -220,7 +223,7 @@ object ReplyEngine {
                 val arr = JSONArray(text.substring(start, end + 1))
                 val items = ArrayList<String>()
                 for (i in 0 until arr.length()) {
-                    val item = arr.optString(i)
+                    val item = optText(arr, i)
                         .trim()
                         .trim('"', '“', '”', '\'', ' ', '\n')
                     if (item.isNotEmpty()) items.add(item)

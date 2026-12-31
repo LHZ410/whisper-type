@@ -109,16 +109,6 @@ object ScenePolicy {
         AppScene.OTHER -> 30
     }
 
-    /**
-     * 语音整理强度的默认档：聊天要干净利落，代码/终端一个字都别动。
-     * 用户手动选过档位就以用户为准，这里只作为「没选过」时的建议。
-     */
-    fun defaultVoiceLevel(scene: AppScene): String = when (scene) {
-        AppScene.CODE -> "raw"
-        AppScene.MAIL, AppScene.DOC -> "tight"
-        else -> "standard"
-    }
-
     /** 这个场景适合「说完直接发送」吗：只有聊天类应用有明确的发送动作。 */
     fun allowsAutoSend(scene: AppScene): Boolean = scene == AppScene.CHAT
 }
