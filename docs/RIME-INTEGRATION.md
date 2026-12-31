@@ -3,31 +3,30 @@
 > 目标：在现有「AI 建议 + 英文键盘」基础上，加一套真正可用的中文输入引擎，一套引擎同时覆盖全拼、双拼、五笔，用 Rime schema 切换。
 > 现状：`AiImeService` 只有 QWERTY + 符号页，`commitText` 直接上屏字母，无组合输入、无候选栏。
 
-## 0. 功能状态（2026-12-01 已落地）
+## 0. 当前实现状态
 
-| 功能 | 状态 | 说明 |
+> 注：下文第 1–8 节保留了早期选型与分阶段设计稿作为历史参考；**实际落地情况以本节为准**：
+
+| 项 | 实际状态 | 说明 |
 | --- | --- | --- |
-| 英文/符号键盘 | ✅ | QWERTY、符号页、Shift、连删、发送键 |
+| 英文/符号键盘 | ✅ | QWERTY、九宫格、符号页、Shift、连删、发送键 |
 | AI 建议卡片上屏 | ✅ | 竖排卡片，点击整句 `commitText` |
-| 中文引擎（librime） | ✅ | `liblibrime_jni.so` 三 ABI + `assets/rime` 词库，首启解压部署 |
-| 全拼 | ✅ | `luna_pinyin`，`nihao` → 你好 |
-| 双拼 6 方案 | ✅ | 自然码/小鹤/微软/智能ABC/拼音加加/四通，全部自测通过 |
-| 五笔 | ✅ | `wubi86`，`wqvb` → 你好 |
-| 候选栏 / 组合串 / 方案切换 | ✅ | 键盘上方一行候选；长按 `中/英` 弹方案列表 |
+| 中文引擎（librime） | ✅ | 实际采用 Trime 预编译 `liblibrime_jni.so`（仓库 `jniLibs/` 保留 3 个 ABI，Gradle `abiFilters` 仅打包 `arm64-v8a`） |
+| 词库与语言模型 | ✅ | `luna_pinyin.dict.yaml` + `wubi86` / `wubi98` + `pinyin_simp` + `zh-hans-t-essay-bgw.gram`（约 39 MB 未压缩） |
+| 输入方案（共 14 个） | ✅ | 全拼 `luna_pinyin`、双拼 8 种（自然码 / 搜狗 / 紫光 / 小鹤 / 微软 / 智能ABC / 拼音加加 / 四通）、五笔 3 种（86 / 98 / 五笔·拼音混输）、九宫格 2 种（`t9_pinyin` / `t9_wubi`） |
+| 候选栏 / 组合串 / 方案切换 | ✅ | 键盘上方候选栏；长按 `中/英` 弹方案列表 |
 
-自测（debug 包启动即跑）：`adb logcat -s AiIme | grep selftest`，7 个方案全部 PASS。
+## 1. 早期方案选型（历史设计稿）
 
-## 1. 结论先行
-
-| 项 | 选择 | 理由 |
+| 项 | 早期方案设想 | 理由 |
 | --- | --- | --- |
 | 引擎 | librime（C++，BSD-3-Clause） | 一份引擎覆盖音码/形码，schema 换即换输入法 |
-| JNI | **自建 thin wrapper**（约 300 行 C++） | trime 的 `librime_jni` 是 GPL-3.0，直接搬会传染整个 App |
-| 部署形态 | 预编译 `librime.so` 入库 `jniLibs/`，CMake 只编 JNI 薄壳 | 避免每次全量编 librime（含 Boost）
-| 词库 | `luna_pinyin`（全拼）+ 6 种双拼 schema + `wubi86`（五笔） | 全部随包内置，运行时切换，见 3.3 |
+| JNI | 自建 thin wrapper（约 300 行 C++） | 避免 Trime GPL-3.0 传染（当前仓库实际直接集成了 Trime `liblibrime_jni.so`，整体按 GPL-3.0 对待） |
+| 部署形态 | 预编译 `librime.so` 入库 `jniLibs/`，CMake 只编 JNI 薄壳 | 避免每次全量编 librime（含 Boost） |
+| 词库 | `luna_pinyin`（全拼）+ 双拼 schema + `wubi86`（五笔） | 全部随包内置，运行时切换，见 3.3 |
 | 切换粒度 | 全局默认 schema + 键盘内长按「中/英」快速切换 | 与现有 UI 不冲突 |
 
-**关键取舍**：不要 fork Trime。Trime 是完整输入法前端（GPL-3.0，含主题/键盘/引擎全套），接入成本高于收益；只取 librime 的 C API。
+**现状提醒**：当前代码未走自建 CMake 薄壳，而是直接集成了 [in-put/trime-prebuilt](https://github.com/in-put/trime-prebuilt) 的 `liblibrime_jni.so`，许可影响详见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
 ## 2. 架构
 
@@ -73,11 +72,10 @@ android {
     ndkVersion = "27.0.12077973"
     defaultConfig {
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=c++_shared" } }
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }  // 先砍 x86，模拟器单独开
+        ndk { abiFilters += listOf("arm64-v8a") }  // 实际构建仅保留 arm64-v8a（避免体积超过 100 MB）
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt") } }
-    // 词库体积大，release 用 ABI split
-    splits { abi { isEnable = true; reset(); include("arm64-v8a", "armeabi-v7a"); isUniversalApk = false } }
+    // 早期设计曾考虑双 ABI split；当前仅打包 arm64-v8a，未启用 splits
 }
 ```
 
@@ -150,7 +148,7 @@ target_link_libraries(rime_jni PRIVATE ${CMAKE_SOURCE_DIR}/../../../../libs/libr
 | `.../rime/RimeSession.kt` | 单例：deploy、processKey、候选、schema | 所有调用串到单线程 `HandlerThread`，避免 librime 非线程安全 |
 | `.../rime/RimeSchema.kt` | 枚举 8 项：`QUANPIN("luna_pinyin","全拼")`、`SHUANGPIN_ZRM("double_pinyin","自然码")`、`SHUANGPIN_FLYPY("double_pinyin_flypy","小鹤")`、`SHUANGPIN_MSPY("double_pinyin_mspy","微软")`、`SHUANGPIN_ABC("double_pinyin_abc","智能ABC")`、`SHUANGPIN_PYJJ("double_pinyin_pyjj","拼音加加")`、`SHUANGPIN_ST("double_pinyin_st","四通")`、`WUBI86("wubi86","五笔86")` | 存 schemaId 到 Prefs；搜狗双拼复用 `double_pinyin` |
 | `.../rime/RimeAssets.kt` | assets → filesDir 解压，按 `version.txt` 比对 | 首启一次性，带进度回调 |
-| `.../ui/CandidateBar.kt` | 候选栏 View（可复用 `bg_pill_soft`、`bg_chip`） | 高度 34dp，横向滚动 + `‹ ›` 翻页 |
+| `.../ui/CandidateBar.kt` | 候选栏 View（实际位于 `.../ime/CandidateBar.kt`，样式走 `SkinDrawables`） | 高度 34dp，横向滚动 + `‹ ›` 翻页 |
 | `res/layout/view_candidate_bar.xml` | 候选栏布局 | 插在 `view_keyboard.xml` 的 `keyboardPane` 之上 |
 | `assets/rime/**` | 词库与配置 | 见 3.2 |
 | `libs/librime/**` | 预编译头与 so（不打进 APK，仅构建期） | `.gitignore` 里按需决定是否入库 |
