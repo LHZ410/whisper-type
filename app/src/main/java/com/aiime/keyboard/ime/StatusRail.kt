@@ -12,6 +12,8 @@ import com.aiime.keyboard.context.ScreenContextStore
 import com.aiime.keyboard.context.ScreenReaderService
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.databinding.ViewKeyboardBinding
+import com.aiime.keyboard.theme.SkinDrawables
+import com.aiime.keyboard.theme.SkinManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -64,22 +66,23 @@ class StatusRail(private val host: Host) {
 
     fun updateContext() {
         val b = host.binding() ?: return
+        val pal = SkinManager.palette()
         // 安全输入模式：不读屏，状态栏直接说明原因
         if (host.secureInput()) {
             b.ctxText.text = host.string(R.string.ctx_secure)
-            b.ctxDot.setBackgroundResource(R.drawable.bg_dot_off)
+            b.ctxDot.background = SkinDrawables.dotOff(pal)
             return
         }
         // 没开读屏权限时，顶行直接说明「点这里开启」，比干等上下文有用
         if (!ScreenReaderService.isEnabled(host.context())) {
             b.ctxText.text = host.string(R.string.ctx_need_access)
-            b.ctxDot.setBackgroundResource(R.drawable.bg_dot_off)
+            b.ctxDot.background = SkinDrawables.dotOff(pal)
             return
         }
         // 用户自己关了「允许读取屏幕内容」：前台是什么都读不到，先说清是这个原因
         if (!Prefs.captureEnabled) {
             b.ctxText.text = host.string(R.string.ctx_capture_off)
-            b.ctxDot.setBackgroundResource(R.drawable.bg_dot_off)
+            b.ctxDot.background = SkinDrawables.dotOff(pal)
             return
         }
         val ctx = ScreenContextStore.current
@@ -87,7 +90,7 @@ class StatusRail(private val host: Host) {
             // 系统没给截图能力：更新后无障碍服务没重新绑定，得让用户关一次再开
             if (ScreenContextStore.screenshotBlocked) {
                 b.ctxText.text = host.string(R.string.ctx_recap)
-                b.ctxDot.setBackgroundResource(R.drawable.bg_dot_off)
+                b.ctxDot.background = SkinDrawables.dotOff(pal)
                 return
             }
             // 扫过了但一个字都没拿到：目标应用把节点树藏了（微信 8.0.52 起）。
@@ -95,12 +98,11 @@ class StatusRail(private val host: Host) {
             val blocked = ScreenContextStore.lastEmptyLabel
             b.ctxText.text =
                 if (blocked != null) host.string(R.string.ctx_blocked, blocked) else hint()
-            b.ctxDot.setBackgroundResource(
-                if (blocked != null) R.drawable.bg_dot_off else R.drawable.bg_dot
-            )
+            b.ctxDot.background =
+                if (blocked != null) SkinDrawables.dotOff(pal) else SkinDrawables.dot(pal)
             return
         }
-        b.ctxDot.setBackgroundResource(R.drawable.bg_dot)
+        b.ctxDot.background = SkinDrawables.dot(pal)
         // 整条交给 TextView：最多三行，放不下的由 ellipsize 显示省略号（不在这里硬截字）
         b.ctxText.text = if (ctx.lines.isEmpty()) ctx.appLabel else "${ctx.appLabel} · ${ctx.lastLine}"
     }
@@ -125,17 +127,17 @@ class StatusRail(private val host: Host) {
 
         val ai = Frame(
             host.string(R.string.kb_model_prefix),
-            if (usable) "$name · ${provider!!.model}$tail" else unset,
+            if (provider != null && provider.ready) "$name · ${provider.model}$tail" else unset,
             usable
         )
-        val asrReady = usable && provider!!.asrModelName.isNotBlank()
+        val asrReady = provider != null && provider.ready && provider.asrModelName.isNotBlank()
         val voice = Frame(
             host.string(R.string.kb_model_voice_prefix),
-            if (asrReady) "$name · ${provider!!.asrModelName}$tail" else unset,
+            if (provider != null && asrReady) "$name · ${provider.asrModelName}$tail" else unset,
             asrReady
         )
         val baidu = Prefs.handwritingAk.isNotBlank() && Prefs.handwritingSk.isNotBlank()
-        val hwProvider = host.handwritingProvider()
+        val hwProvider = HandwritingPanel.visionProvider(provider)
         val hw = Frame(
             host.string(R.string.kb_model_hw_prefix),
             when {

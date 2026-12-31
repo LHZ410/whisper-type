@@ -32,7 +32,7 @@ internal enum class SymbolGroup(val icon: String, val title: String) {
     companion object {
         /** 按枚举名还原上次的分类；名字对不上（改过枚举）就回中文。 */
         fun fromId(id: String): SymbolGroup =
-            values().firstOrNull { it.name == id } ?: CHINESE
+            entries.firstOrNull { it.name == id } ?: CHINESE
     }
 }
 
@@ -270,7 +270,7 @@ internal object KeyboardLayouts {
      */
     fun symbolTabRow(current: SymbolGroup, back: KeyAction = KeyAction.ToLetters): RowSpec = RowSpec(
         listOf(KeySpec("‹ 返回", 1.4f, back, textSize = 13f)) +
-            SymbolGroup.values().map {
+            SymbolGroup.entries.map {
                 KeySpec(it.tabLabel, 0.85f, KeyAction.SymbolTab(it), highlight = it == current, textSize = 11f)
             } +
             listOf(KeySpec("⌫", 1.8f, KeyAction.Delete, textSize = 19f))

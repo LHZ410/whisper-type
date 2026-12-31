@@ -1,12 +1,17 @@
 package com.aiime.keyboard
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.aiime.keyboard.ai.ReplyEngine
 import com.aiime.keyboard.data.Prefs
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -25,10 +30,12 @@ class ProcessTextActivity : AppCompatActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var sourceText: String = ""
+    private var readOnly: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sourceText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
+        readOnly = intent.getBooleanExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, false)
         if (sourceText.isBlank()) {
             finish()
             return
@@ -75,15 +82,40 @@ class ProcessTextActivity : AppCompatActivity() {
     private fun run(instruction: String) {
         val provider = Prefs.activeProvider()
         if (provider == null || !provider.ready) {
+            Toast.makeText(this, R.string.pt_need_provider, Toast.LENGTH_SHORT).show()
             finish()
             return
         }
         scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                runCatching { ReplyEngine.rewrite(provider, sourceText, instruction) }.getOrNull()
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    Result.success(ReplyEngine.rewrite(provider, sourceText, instruction))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
+            val result = outcome.getOrNull()
             if (result.isNullOrBlank()) {
+                val msg = outcome.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
+                    ?: getString(R.string.voice_failed)
+                Toast.makeText(this@ProcessTextActivity, msg, Toast.LENGTH_SHORT).show()
                 finish()
+                return@launch
+            }
+            if (readOnly) {
+                MaterialAlertDialogBuilder(this@ProcessTextActivity)
+                    .setTitle(R.string.pt_title)
+                    .setMessage(result)
+                    .setPositiveButton(R.string.reply_copy) { _, _ ->
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("aiime", result))
+                        Toast.makeText(this@ProcessTextActivity, R.string.toast_copied, Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton(R.string.dialog_close, null)
+                    .setOnDismissListener { finish() }
+                    .show()
                 return@launch
             }
             val data = Intent().apply {

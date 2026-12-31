@@ -6,7 +6,6 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.aiime.keyboard.R
@@ -53,9 +52,14 @@ class EditToolsPanel(
         fun rewrite(instruction: String)
         /** 宿主输入框连接是否还在；切了 App 就会断，此时动作要延后执行 */
         fun hasConnection(): Boolean
+        fun isSecureInput(): Boolean = false
     }
 
     private val handler = Handler(Looper.getMainLooper())
+
+    fun cancelPending() {
+        handler.removeCallbacksAndMessages(null)
+    }
 
     fun show() {
         host.openFit(host.string(R.string.tools_title))
@@ -67,6 +71,10 @@ class EditToolsPanel(
             gravity = Gravity.CENTER
         }
         askRow.addView(toolButton(host.string(R.string.ask_ai_entry)) {
+            if (host.isSecureInput()) {
+                host.askAi()
+                return@toolButton
+            }
             // 点击：在键盘内部开一个输入框，问题在这里打，与宿主输入框无关。
             // 宿主框里若选中了文字，顺手带过去当问题，省一次复制粘贴。
             val sel = host.selectedText().trim()

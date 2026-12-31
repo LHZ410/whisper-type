@@ -66,7 +66,6 @@ class CandidateBar(
         fun dropVoiceFix()
         /** 上屏后的联想词 */
         fun predictList(): List<String>
-        fun clearPredict()
         /** AI 边打边补全的续写文本，null 表示没有 */
         fun smartSuggestion(): String?
         /** 续写请求正在路上（还没结果） */
@@ -305,7 +304,7 @@ class CandidateBar(
     }
 
     fun refresh(pageTurn: Boolean = false, forward: Boolean = true) {
-        val bar = candidateBar ?: return
+        if (candidateBar == null) return
         val row = candidateRow ?: return
         val preedit = preeditView ?: return
         // 默认不露「展开」，只有拼音候选多的时候才在下面那个分支里打开
@@ -461,7 +460,7 @@ class CandidateBar(
             } else {
                 comp.preedit
             }
-            if (preedit.text.toString() != code) preedit.text = code
+            if (!TextUtils.equals(preedit.text, code)) preedit.text = code
             preedit.visibility = View.VISIBLE
             // 自定义短语优先占位：命中编码就排在最前面，一点即上屏
             val specs = ArrayList<ChipSpec>(12)
@@ -587,7 +586,7 @@ class CandidateBar(
             .translationX(0f)
             .scaleX(1f)
             .setDuration(150)
-            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .setInterpolator(DECEL)
             .start()
     }
 
@@ -603,7 +602,7 @@ class CandidateBar(
         TextView(host.context()).apply {
             text = label
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTextColor(host.color(if (accent) R.color.accent else R.color.muted))
+            setTextColor(if (accent) host.palette.accent else host.palette.muted)
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -649,6 +648,8 @@ class CandidateBar(
             "barH=${swapHost?.getChildAt(1)?.height}"
 
     companion object {
+        private val DECEL = android.view.animation.DecelerateInterpolator()
+
         /**
          * 把「同一编码下用户选过的词」提到候选最前面。
          *

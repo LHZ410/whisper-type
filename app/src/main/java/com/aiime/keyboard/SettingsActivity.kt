@@ -125,19 +125,25 @@ class SettingsActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         // targetSdk 35 起系统强制 edge-to-edge：状态栏/导航栏颜色 API 失效，
-        // 根布局背景会自动铺到系统栏后面。这里给根补上系统栏 insets padding，
-        // 避免顶部标题、底部内容被系统栏遮挡；低版本系统仍走 statusBarColor，行为不变。
+        // 根布局背景会自动铺到系统栏后面。这里给根补上系统栏与键盘 insets padding，
+        // 避免顶部标题、底部内容或输入框被系统栏/软键盘遮挡。
         if (Build.VERSION.SDK_INT >= 35) {
+            val padL = binding.root.paddingLeft
+            val padT = binding.root.paddingTop
+            val padR = binding.root.paddingRight
+            val padB = binding.root.paddingBottom
             ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
                 val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-                v.setPadding(v.paddingLeft, bars.top, v.paddingRight, v.paddingBottom)
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                v.setPadding(
+                    padL + bars.left,
+                    padT + bars.top,
+                    padR + bars.right,
+                    padB + maxOf(bars.bottom, ime.bottom)
+                )
                 insets
             }
         }
-        // 页面底色比卡片深一层，状态栏/导航栏跟着走，避免顶部出现一条白带
-        val pageBg = ContextCompat.getColor(this, R.color.page_bg)
-        window.statusBarColor = pageBg
-        window.navigationBarColor = pageBg
 
         binding.btnBack.setOnClickListener { finish() }
         // 关于里的版本号跟上面「版本 x.y.z」同源，避免两处对不上
@@ -201,7 +207,7 @@ class SettingsActivity : AppCompatActivity() {
 
     /** 模型下载可能发生在离开设置页之后，回调挂在 Application 上，回到页面时重绘即可 */
     private fun installOfflineAsrCallbacks() {
-        OfflineAsr.onProgress = { percent, name ->
+        OfflineAsr.onProgress = { percent, _ ->
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 offlineProgress = percent
@@ -879,7 +885,7 @@ class SettingsActivity : AppCompatActivity() {
             renderHandwriting()
         })
         c.addView(FormUi.divider(this))
-        c.addView(FormUi.textRow(this, getString(R.string.hw_sk), Prefs.handwritingSk) {
+        c.addView(FormUi.textRow(this, getString(R.string.hw_sk), Prefs.handwritingSk, secret = true) {
             Prefs.handwritingSk = it
             renderHandwriting()
         })
@@ -1425,7 +1431,7 @@ class SettingsActivity : AppCompatActivity() {
             .setNegativeButton(R.string.dialog_cancel, null)
             .setPositiveButton(R.string.backup_do) { _, _ ->
                 val pw = p1.text.toString()
-                if (pw.length < 6 || pw != p2.text.toString()) {
+                if (pw.length < 8 || pw != p2.text.toString()) {
                     toast(getString(R.string.backup_pw_mismatch))
                     return@setPositiveButton
                 }
@@ -1543,7 +1549,7 @@ class SettingsActivity : AppCompatActivity() {
                 Prefs.clipPersist
             ) { on ->
                 Prefs.clipPersist = on
-                if (on) com.aiime.keyboard.data.ClipHistory.attach(this) else Prefs.clipHistoryRaw = ""
+                if (on) com.aiime.keyboard.data.ClipHistory.attach(this) else com.aiime.keyboard.data.ClipHistory.clear()
                 renderSystem()
             }
         )
@@ -1665,6 +1671,7 @@ class SettingsActivity : AppCompatActivity() {
                     toast(getString(R.string.update_latest, BuildConfig.VERSION_NAME))
                 } else {
                     Prefs.updateLastCheck = System.currentTimeMillis()
+                    if (isFinishing || isDestroyed) return@onSuccess
                     UpdatePrompt.show(this@SettingsActivity, info)
                 }
             }.onFailure { e ->

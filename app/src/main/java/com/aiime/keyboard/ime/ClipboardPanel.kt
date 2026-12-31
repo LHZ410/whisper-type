@@ -9,7 +9,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.content.ContextCompat
 import com.aiime.keyboard.R
 import com.aiime.keyboard.data.ClipHistory
 import com.aiime.keyboard.data.ClipItem
@@ -122,9 +121,10 @@ class ClipboardPanel(
     }
 
     private fun card(item: ClipItem): View {
+        val pal = host.palette
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundResource(R.drawable.bg_key)
+            background = SkinDrawables.key(pal)
             setPadding(host.dp(12), host.dp(9), host.dp(12), host.dp(8))
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(
@@ -137,19 +137,14 @@ class ClipboardPanel(
                 if (it.length > 80) it.take(80) + "…" else it
             }
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(ContextCompat.getColor(context, R.color.on_surface))
+            setTextColor(pal.onSurface)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
         })
         card.addView(TextView(context).apply {
             text = if (item.pinned) "★ ${age(item.at)}" else age(item.at)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setTextColor(
-                ContextCompat.getColor(
-                    context,
-                    if (item.pinned) R.color.accent else R.color.muted
-                )
-            )
+            setTextColor(if (item.pinned) pal.accent else pal.muted)
             setPadding(0, host.dp(3), 0, 0)
         })
 

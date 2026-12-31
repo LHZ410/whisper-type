@@ -18,6 +18,8 @@ import com.aiime.keyboard.databinding.ViewKeyboardBinding
 import com.aiime.keyboard.theme.SkinDrawables
 import com.aiime.keyboard.theme.SkinPalette
 import com.aiime.keyboard.ui.LangKeyView
+import kotlin.math.abs
+import kotlin.math.max
 
 /**
  * 键面绘制与键位触摸：把 [RowSpec] 列表铺成一行行键帽，并给每个键绑上
@@ -47,7 +49,6 @@ internal class KeyboardView(private val host: Host) {
         fun onKey(action: KeyAction)
         fun clearAllText()
         fun moveCursor(steps: Int)
-        fun refreshCandidates()
         fun showSchemaPanel()
 
         /** 长按 ⇧：直接锁大写 */
@@ -82,6 +83,8 @@ internal class KeyboardView(private val host: Host) {
     companion object {
         /** 按下时键位缩到多小：足够明显，又不至于让键面上的字跟着糊掉 */
         private const val PRESS_SCALE = 0.94f
+
+        private val DECEL = DecelerateInterpolator()
 
         /**
          * 需要做光学居中的全角标点：这些字形在一个 em 方框里都蹲在左下角（基线对齐）。
@@ -140,6 +143,20 @@ internal class KeyboardView(private val host: Host) {
     }
 
     private val handler = Handler(Looper.getMainLooper())
+    private val touchSlop: Float by lazy {
+        ViewConfiguration.get(host.context()).scaledTouchSlop.toFloat()
+    }
+    private val longPressDelay: Long by lazy {
+        ViewConfiguration.getLongPressTimeout().toLong()
+    }
+    private var rowsAnimating = false
+
+    private val detachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) {
+            cancelPending()
+        }
+    }
 
     /** 删除键：连续删除的脉冲动画要直接改它的键帽 */
     private var deleteKey: TextView? = null
@@ -162,11 +179,22 @@ internal class KeyboardView(private val host: Host) {
     /** 底部分类栏本身；点分类切页时跟键位一起淡一下，但绝不位移 */
     private var tabRow: View? = null
 
+    fun cancelPending() {
+        handler.removeCallbacksAndMessages(null)
+    }
+
     /** 最近一次画出来的删除键；键盘重建后引用会换新的 */
     fun deleteKeyView(): TextView? = deleteKey
 
     /** 整块键盘重绘；键帽引用一并失效，交给本次装配重新填 */
     fun render(b: ViewKeyboardBinding, rows: List<RowSpec>, rowHeightPx: Int) {
+        cancelPending()
+        rowsAnimating = false
+        val prevPane = pane
+        if (prevPane !== b.keyboardPane) {
+            prevPane?.removeOnAttachStateChangeListener(detachListener)
+            b.keyboardPane.addOnAttachStateChangeListener(detachListener)
+        }
         pane = b.keyboardPane
         b.keyboardPane.removeAllViews()
         deleteKey = null
@@ -286,7 +314,7 @@ internal class KeyboardView(private val host: Host) {
      * 横向不明显大于纵向时不动，免得手指上下蹭一下键区跟着左右乱飘。
      */
     private fun bindSwipeToType(key: TextView, spec: KeySpec) {
-        val slop = ViewConfiguration.get(host.context()).scaledTouchSlop.toFloat()
+        val slop = touchSlop
         var downX = 0f
         var downY = 0f
         var swiping = false
@@ -307,15 +335,15 @@ internal class KeyboardView(private val host: Host) {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
-                    val adx = Math.abs(dx)
-                    val ady = Math.abs(e.rawY - downY)
+                    val adx = abs(dx)
+                    val ady = abs(e.rawY - downY)
                     if (!swiping && adx > slop && adx > ady * 1.25f) {
                         swiping = true
                         // 滑开了就别再把键帽压在按下态，免得看着像已经按下去了
                         v.isPressed = false
                         v.animate().scaleX(1f).scaleY(1f)
                             .setDuration(70)
-                            .setInterpolator(DecelerateInterpolator())
+                            .setInterpolator(DECEL)
                             .start()
                     }
                     // 出了死区就贴着手指走：纵向更明显时不动，交给系统滚动
@@ -326,13 +354,13 @@ internal class KeyboardView(private val host: Host) {
                     v.isPressed = false
                     v.animate().scaleX(1f).scaleY(1f)
                         .setDuration(90)
-                        .setInterpolator(DecelerateInterpolator())
+                        .setInterpolator(DECEL)
                         .start()
                     if (swiping) {
                         // 往左滑 = 往后翻（内容跟着手指走），往右滑回上一类
                         val w = pane?.width ?: 0
                         val moved = keyRows.firstOrNull()?.translationX ?: 0f
-                        if (w > 0 && Math.abs(moved) < w * SWAP_MIN) {
+                        if (w > 0 && abs(moved) < w * SWAP_MIN) {
                             // 只是手抖蹭了一下，回弹就好，不翻页
                             settlePane()
                         } else {
@@ -368,7 +396,7 @@ internal class KeyboardView(private val host: Host) {
      */
     private fun bindBlankSwipe() {
         val p = pane ?: return
-        val slop = ViewConfiguration.get(host.context()).scaledTouchSlop.toFloat()
+        val slop = touchSlop
         var downX = 0f
         var downY = 0f
         var swiping = false
@@ -385,8 +413,8 @@ internal class KeyboardView(private val host: Host) {
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX
-                    val adx = Math.abs(dx)
-                    val ady = Math.abs(e.rawY - downY)
+                    val adx = abs(dx)
+                    val ady = abs(e.rawY - downY)
                     if (!swiping && adx > slop && adx > ady * 1.25f) swiping = true
                     // 和键帽上的那套一样：出了死区就 1:1 跟手
                     if (adx > slop && adx > ady) dragPane(dx)
@@ -396,7 +424,7 @@ internal class KeyboardView(private val host: Host) {
                     if (swiping) {
                         val w = pane?.width ?: 0
                         val moved = keyRows.firstOrNull()?.translationX ?: 0f
-                        if (w > 0 && Math.abs(moved) < w * SWAP_MIN) {
+                        if (w > 0 && abs(moved) < w * SWAP_MIN) {
                             settlePane()
                         } else {
                             settleSwipe(if (e.rawX < downX) 1 else -1)
@@ -427,11 +455,14 @@ internal class KeyboardView(private val host: Host) {
         if (w <= 0) return
         val limit = w * DRAG_LIMIT
         val t = (dx * DRAG_RATIO).coerceIn(-limit, limit)
-        val a = 1f - 0.15f * (Math.abs(t) / w).coerceAtMost(1f)
-        keyRows.forEach {
-            it.animate().cancel()
-            it.translationX = t
-            it.alpha = a
+        val a = 1f - 0.15f * (abs(t) / w).coerceAtMost(1f)
+        val needCancel = rowsAnimating
+        rowsAnimating = false
+        for (i in 0 until keyRows.size) {
+            val row = keyRows[i]
+            if (needCancel) row.animate().cancel()
+            row.translationX = t
+            row.alpha = a
         }
     }
 
@@ -444,17 +475,24 @@ internal class KeyboardView(private val host: Host) {
     ) {
         val rows = keyRows
         if (rows.isEmpty()) {
+            rowsAnimating = false
             onEnd?.invoke()
             return
         }
+        rowsAnimating = true
         rows.forEachIndexed { i, row ->
             row.animate().cancel()
             val a = row.animate()
                 .translationX(toX)
                 .alpha(toAlpha)
                 .setDuration(duration)
-                .setInterpolator(DecelerateInterpolator())
-            if (i == rows.size - 1 && onEnd != null) a.withEndAction(onEnd)
+                .setInterpolator(DECEL)
+            if (i == rows.size - 1) {
+                a.withEndAction {
+                    rowsAnimating = false
+                    onEnd?.invoke()
+                }
+            }
             a.start()
         }
     }
@@ -480,7 +518,7 @@ internal class KeyboardView(private val host: Host) {
         // 手指已经拖到 0.8 屏，松手后又蹦回 0.44 屏再滑出去，那一下最显得不跟手
         val current = keyRows.firstOrNull()?.translationX ?: 0f
         val exit = if (delta > 0) -1f else 1f
-        val span = Math.max(Math.abs(current), w * SWAP_OFFSET).coerceAtMost(w.toFloat())
+        val span = max(abs(current), w * SWAP_OFFSET).coerceAtMost(w.toFloat())
         val outX = exit * span
         animateRows(outX, 0.25f, SWAP_OUT_MS) {
             host.swipeSymbolGroup(delta)
@@ -561,7 +599,7 @@ internal class KeyboardView(private val host: Host) {
             }
             else -> null
         }
-        val longPressDelay = ViewConfiguration.getLongPressTimeout().toLong()
+        val delay = longPressDelay
         key.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -572,7 +610,7 @@ internal class KeyboardView(private val host: Host) {
                     v.scaleY = PRESS_SCALE
                     host.tapFeedback(v)
                     host.onKey(tapActionOf(spec))
-                    longPress?.let { handler.postDelayed(it, longPressDelay) }
+                    longPress?.let { handler.postDelayed(it, delay) }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -581,7 +619,7 @@ internal class KeyboardView(private val host: Host) {
                     v.isPressed = false
                     v.animate().scaleX(1f).scaleY(1f)
                         .setDuration(90)
-                        .setInterpolator(android.view.animation.DecelerateInterpolator())
+                        .setInterpolator(DECEL)
                         .start()
                     true
                 }
@@ -632,7 +670,7 @@ internal class KeyboardView(private val host: Host) {
                 MotionEvent.ACTION_MOVE -> {
                     if (talking) return@setOnTouchListener true
                     if (!dragging) {
-                        if (Math.abs(event.rawX - downX) < threshold) return@setOnTouchListener false
+                        if (abs(event.rawX - downX) < threshold) return@setOnTouchListener false
                         dragging = true
                         handler.removeCallbacks(startTalk)
                         key.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)

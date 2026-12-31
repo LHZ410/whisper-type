@@ -1,6 +1,7 @@
 package com.aiime.keyboard.ime
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.text.InputType
 import android.util.Base64
@@ -15,7 +16,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.aiime.keyboard.Diag
 import com.aiime.keyboard.R
 import com.aiime.keyboard.ai.AiClient
 import com.aiime.keyboard.ai.AiMemory
@@ -23,11 +23,14 @@ import com.aiime.keyboard.ai.AiTurn
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.theme.SkinDrawables
 import com.aiime.keyboard.theme.SkinPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 「问 AI」面板：输入框、附图、思考区、回答区都长在键盘里，不弹对话框。
@@ -87,6 +90,15 @@ class AskPanel(
     private var busy = false
     private var thinkExpanded = false
     private var job: Job? = null
+    private var thumbJob: Job? = null
+    private var thumbBitmap: Bitmap? = null
+
+    private fun setThumbBitmap(bmp: Bitmap?) {
+        val old = thumbBitmap
+        thumbBitmap = bmp
+        previewImage?.setImageBitmap(bmp)
+        if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+    }
 
     val input: EditText? get() = question
 
@@ -303,6 +315,9 @@ class AskPanel(
         host.setAskMode(false)
         job?.cancel()
         job = null
+        thumbJob?.cancel()
+        thumbJob = null
+        setThumbBitmap(null)
         busy = false
         question?.setText("")
         answer = ""
@@ -338,15 +353,35 @@ class AskPanel(
             setTextColor(if (has) host.palette.accent else host.palette.onSurface)
         }
         previewRow?.visibility = if (has) View.VISIBLE else View.GONE
-        if (has) {
-            runCatching {
-                val bytes = Base64.decode(url.orEmpty().substringAfter(",", ""), Base64.NO_WRAP)
-                previewImage?.setImageBitmap(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+        thumbJob?.cancel()
+        thumbJob = null
+        if (!has) {
+            setThumbBitmap(null)
+            return
+        }
+        val targetPx = host.dp(44).coerceAtLeast(1)
+        val dataUrl = url ?: return
+        thumbJob = scope.launch {
+            val bmp = withContext(Dispatchers.IO) { decodeThumbnail(dataUrl, targetPx) }
+            if (!isActive || host.imageUrl() != dataUrl) {
+                bmp?.recycle()
+                return@launch
             }
-        } else {
-            previewImage?.setImageBitmap(null)
+            setThumbBitmap(bmp)
         }
     }
+
+    private fun decodeThumbnail(dataUrl: String, targetPx: Int): Bitmap? = runCatching {
+        val bytes = Base64.decode(dataUrl.substringAfter(",", ""), Base64.NO_WRAP)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > targetPx * 2 || bounds.outHeight / sample > targetPx * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }.getOrNull()
 
     /** 清掉思考区，避免下次打开看到上一次的推理 */
     private fun resetThink() {
@@ -486,42 +521,49 @@ class AskPanel(
         job?.cancel()
         job = scope.launch {
             var lastUiAt = 0L
-            var lastThink = ""
+            val lastThink = AtomicReference("")
             // 历史 + 本轮提问一起发：模型看得到上文，才答得懂「他」「那个」这类追问
             // 图片只放进本轮：历史记忆里不存 base64，否则后续每轮都被撑爆
             val turns = AiMemory.snapshot() + AiTurn(
                 "user", q, image?.let { listOf(it) } ?: emptyList()
             )
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    AiClient.streamChat(
-                        provider,
-                        ASK_SYSTEM,
-                        turns,
-                        maxTokens = 500,
-                        temperature = 0.6,
-                        thinking = showThinking,
-                        imageModel = imageModel
-                    ) { think, content ->
-                        lastThink = think
-                        val now = android.os.SystemClock.uptimeMillis()
-                        if (now - lastUiAt >= 150) {
-                            lastUiAt = now
-                            host.postUi { renderStream(think, content) }
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    Result.success(
+                        AiClient.streamChat(
+                            provider,
+                            ASK_SYSTEM,
+                            turns,
+                            maxTokens = 500,
+                            temperature = 0.6,
+                            thinking = showThinking,
+                            imageModel = imageModel,
+                            isCancelled = { !isActive }
+                        ) { think, content ->
+                            lastThink.set(think)
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - lastUiAt >= 150) {
+                                lastUiAt = now
+                                host.postUi { renderStream(think, content) }
+                            }
                         }
-                    }
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
             busy = false
             val text = result.getOrNull()
             if (text.isNullOrBlank()) {
                 val msg = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                     ?: host.string(R.string.voice_failed)
-                renderFinal(lastThink, msg)
+                renderFinal(lastThink.get(), msg)
                 host.toast(msg)
             } else {
                 answer = text
-                renderFinal(lastThink, text)
+                renderFinal(lastThink.get(), text)
                 // 成功了才记账：历史里不留失败重试的残句
                 AiMemory.add("user", q)
                 AiMemory.add("assistant", text)

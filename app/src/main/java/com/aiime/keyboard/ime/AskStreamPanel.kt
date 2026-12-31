@@ -15,11 +15,14 @@ import com.aiime.keyboard.ai.AiTurn
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.data.Provider
 import com.aiime.keyboard.theme.SkinPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 「问一下 AI」的流式回答面板：思考过程 + 正文边收边显示，答完给「插入 / 关闭」。
@@ -86,6 +89,11 @@ class AskStreamPanel(
     fun lastQuestion(): String = question
     fun lastProvider(): Provider? = provider
 
+    fun cancel() {
+        job?.cancel()
+        job = null
+    }
+
     /** 相册回图后按原问题重发一次（图片状态在服务侧，这里只负责重跑流式） */
     fun resend(q: String, p: Provider) = startAsk(q, p, resend = true)
 
@@ -143,14 +151,14 @@ class AskStreamPanel(
 
         thinkView = TextView(host.context()).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(host.color(R.color.muted))
+            setTextColor(host.palette.muted)
             setLineSpacing(host.dp(2).toFloat(), 1f)
             visibility = View.GONE
             setOnClickListener { toggleThink() }
         }
         bodyView = TextView(host.context()).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTextColor(host.color(R.color.on_surface))
+            setTextColor(host.palette.onSurface)
             setLineSpacing(host.dp(2).toFloat(), 1f)
         }
         content.addView(thinkView)
@@ -187,38 +195,45 @@ class AskStreamPanel(
         )
         job = scope.launch {
             var lastUiAt = 0L
-            var lastThink = ""
-            val result = withContext(Dispatchers.IO) {
-                runCatching {
-                    AiClient.streamChat(
-                        p,
-                        ASK_SYSTEM,
-                        turns,
-                        maxTokens = 500,
-                        temperature = 0.6,
-                        thinking = showThinking,
-                        imageModel = imageModel
-                    ) { think, content ->
-                        // 思考全文每帧都留底，UI 才节流（150ms 一次，避免抖动）
-                        lastThink = think
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastUiAt >= 150) {
-                            lastUiAt = now
-                            host.post { renderStream(think, content) }
+            val lastThink = AtomicReference("")
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    Result.success(
+                        AiClient.streamChat(
+                            p,
+                            ASK_SYSTEM,
+                            turns,
+                            maxTokens = 500,
+                            temperature = 0.6,
+                            thinking = showThinking,
+                            imageModel = imageModel,
+                            isCancelled = { !isActive }
+                        ) { think, content ->
+                            // 思考全文每帧都留底，UI 才节流（150ms 一次，避免抖动）
+                            lastThink.set(think)
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastUiAt >= 150) {
+                                lastUiAt = now
+                                host.post { renderStream(think, content) }
+                            }
                         }
-                    }
+                    )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
             val answer = result.getOrNull()
             if (answer.isNullOrBlank()) {
                 // 失败原因直接摆出来，别都报一句「语音失败」让人无从下手
                 val msg = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
                     ?: host.string(R.string.voice_failed)
-                renderFinal(lastThink, msg)
+                renderFinal(lastThink.get(), msg)
                 addActionRow(asked, null)
                 return@launch
             }
-            renderFinal(lastThink, answer)
+            renderFinal(lastThink.get(), answer)
             addActionRow(asked, answer)
             host.clearImage(silent = true)
             // 成功了才记账；失败重发不往历史里塞重复提问，开关重发同理

@@ -10,11 +10,11 @@ import android.os.Looper
 import android.widget.TextView
 import android.view.inputmethod.InputConnection
 import androidx.core.content.ContextCompat
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
 import com.aiime.keyboard.R
 import com.aiime.keyboard.SETTINGS_ANCHOR_MODEL
 import com.aiime.keyboard.SETTINGS_ANCHOR_VOICE
-import com.aiime.keyboard.ai.AiClient
 import com.aiime.keyboard.ai.AppScene
 import com.aiime.keyboard.ai.AsrClient
 import com.aiime.keyboard.ai.OfflineAsr
@@ -26,6 +26,7 @@ import com.aiime.keyboard.context.ScreenContextStore
 import com.aiime.keyboard.data.PredictMemory
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.data.VoiceText
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -112,46 +113,22 @@ class VoiceController(private val host: Host) {
 
         /** 音量柱状图字符，从静音到最大 */
         private const val VOICE_BARS = "▁▂▃▄▅▆▇█"
-
-        /**
-         * 语音转写标点修正的提示词。
-         * 核心约束是「只动标点、不动文字」，否则 delete+rewrite 会破坏用户内容。
-         */
-        private val PUNCT_SYSTEM_PROMPT = """
-            你是中文标点修正器。用户给你一段语音转写的文字，你只做一件事：整理标点。
-            规则：
-            1. 在自然断句处补上逗号、句号、问号、感叹号、顿号、分号、冒号
-            2. 修正明显用错的标点，删除重复多余的标点
-            3. 句末必须有句号、问号或感叹号之一
-            4. 绝对不要改动文字本身：不增字、不删字、不改字、不换同义词
-            5. 不要添加引号、括号、书名号这类需要成对判断的符号
-            6. 直接输出整理后的文字，不要任何解释、不要重复原文
-        """.trimIndent()
-
-        /**
-         * 语音纠错候选的提示词：比标点修正多一步「同音错字」。
-         * 语音识别容易把字听错（说「逗号」识别成「导航」），让模型结合上下文判断。
-         */
-        private val VOICE_FIX_PROMPT = """
-            你是中文语音输入的校正器。输入是一段语音识别出来的文字，可能有同音错字、错别字和缺失的标点。
-            你要做三件事：
-            1. 补全标点，句末必须有句号、问号或感叹号
-            2. 结合上下文改正明显的同音错字/错别字（例如把「导航」改成「逗号」这类被听错的词）
-            3. 删掉「嗯、啊、呃」这类没有意义的口头禅
-            约束：
-            - 拿不准的地方原样保留，绝不为了通顺而改写句子、换同义词、增删信息
-            - 只输出校正后的文字本身：不要解释、不要引号、不要额外换行
-        """.trimIndent()
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private val recorder = VoiceRecorder()
     private var recognizing = false
+    @Volatile
+    private var offlineActive = false
     private var voiceJob: Job? = null
     private val asrMutex = Mutex()
+    private val statusSb = StringBuilder(64)
 
     /** 本轮录音已经上屏的字数，用于状态行反馈 */
+    @Volatile
     private var voiceChars = 0
+
+    val isActive: Boolean get() = recorder.isRecording || recognizing || offlineActive
 
     /** 本轮语音已上屏的原文，标点修正后要整段替换它 */
     private val voiceCommitted = StringBuilder()
@@ -223,27 +200,40 @@ class VoiceController(private val host: Host) {
                 if (System.currentTimeMillis() >= voiceErrorUntil) {
                     val sec = (recorder.elapsedMs / 1000).toInt()
                     // 波形按 0~5e-3 映射到 8 档，适配本机的低音量量级
-                    val wave = levelHistory.joinToString("") {
-                        VOICE_BARS[(it / 5e-3f * 7f).toInt().coerceIn(0, 7)].toString()
+                    statusSb.setLength(0)
+                    statusSb.append(sec / 60).append(':')
+                    val rem = sec % 60
+                    if (rem < 10) statusSb.append('0')
+                    statusSb.append(rem).append(' ')
+                    for (i in 0 until levelHistory.size) {
+                        val level = levelHistory[i]
+                        statusSb.append(VOICE_BARS[(level / 5e-3f * 7f).toInt().coerceIn(0, 7)])
                     }
-                    voiceStatus = buildString {
-                        append("%d:%02d ".format(sec / 60, sec % 60))
-                        append(wave)
-                        if (voiceChars > 0) append(" · 已上屏 $voiceChars 字")
-                        else if (quietSince > 0) append(" · 停顿中")
-                    }
+                    val chars = voiceChars
+                    if (chars > 0) statusSb.append(" · 已上屏 ").append(chars).append(" 字")
+                    else if (quietSince > 0) statusSb.append(" · 停顿中")
+                    voiceStatus = statusSb.toString()
                     applyVoiceStatus()
                 }
                 handler.postDelayed(this, 200)
             } else if (recognizing) {
                 if (System.currentTimeMillis() >= voiceErrorUntil) {
                     voiceDots = (voiceDots + 1) % 4
-                    voiceStatus = "正在识别" + ".".repeat(voiceDots)
+                    voiceStatus = when (voiceDots) {
+                        0 -> "正在识别"
+                        1 -> "正在识别."
+                        2 -> "正在识别.."
+                        else -> "正在识别..."
+                    }
                     applyVoiceStatus()
                 }
                 handler.postDelayed(this, 400)
             }
         }
+    }
+
+    fun cancelPending() {
+        handler.removeCallbacksAndMessages(null)
     }
 
     /** 只刷新编码行，不重建候选，避免每 200ms 抖动 */
@@ -432,7 +422,9 @@ class VoiceController(private val host: Host) {
                     lastCutAt = now
                     lastLoudAt = now
                     recorder.takeChunk()?.let { pcm ->
-                        Diag.d("voice chunk ${pcm.size / 32}ms (${if (saidOneSentence) "停顿" else "超时"})")
+                        if (BuildConfig.DEBUG) {
+                            Diag.d("voice chunk ${pcm.size / 32}ms (${if (saidOneSentence) "停顿" else "超时"})")
+                        }
                         transcribeChunk(pcm)
                     }
                 }
@@ -453,23 +445,37 @@ class VoiceController(private val host: Host) {
             return
         }
         asrMutex.withLock {
-            val result = runCatching {
+            val result = try {
                 if (offline) {
-                    val raw = OfflineAsr.transcribe(host.context(), pcm)
+                    offlineActive = true
+                    val raw = try {
+                        OfflineAsr.transcribe(host.context(), pcm)
+                    } finally {
+                        offlineActive = false
+                    }
                     // 热词纠错：同音错字按「自己常打的词」掰回来，只动整词同音的片段
-                    if (Prefs.voiceHotWordFix && raw.isNotBlank()) {
-                        VoiceHotWords.correct(
-                            host.context(), raw, PredictMemory.hotWords(30, minCount = 2)
-                        )
-                    } else raw
+                    Result.success(
+                        if (Prefs.voiceHotWordFix && raw.isNotBlank()) {
+                            VoiceHotWords.correct(
+                                host.context(), raw, PredictMemory.hotWords(30, minCount = 2)
+                            )
+                        } else raw
+                    )
                 } else {
-                    AsrClient.transcribe(
-                        provider!!,
-                        VoiceRecorder.toWav(pcm),
-                        PredictMemory.hotWords(30),
-                        Prefs.voiceLanguage
+                    val online = provider ?: return
+                    Result.success(
+                        AsrClient.transcribe(
+                            online,
+                            VoiceRecorder.toWav(pcm),
+                            PredictMemory.hotWords(30),
+                            Prefs.voiceLanguage
+                        )
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
             }
             val text = result.getOrNull()
             if (!text.isNullOrBlank()) {
@@ -505,9 +511,9 @@ class VoiceController(private val host: Host) {
             voiceStatus = "⚠ " + msg
             applyVoiceStatus()
             handler.postDelayed({
-                // 时间戳比对才知道是不是「本条」提示到期：期间又失败/又开录音会刷新 until，
+                // 时间戳比对才知道是不是「本条」提示到期：期间又失败/又开录音会刷新 voiceErrorUntil，
                 // 旧的延时就不能再动状态行。
-                if (System.currentTimeMillis() >= until) {
+                if (System.currentTimeMillis() >= voiceErrorUntil) {
                     voiceStatus = null
                     // 不能用 applyVoiceStatus()——它开头 `voiceStatus ?: return`，
                     // null 时直接返回，preedit 会一直挂着这条旧提示、候选层也回不来。
@@ -579,7 +585,7 @@ class VoiceController(private val host: Host) {
 
     /** 语音结果直接插入，不触发联想，避免打断正在进行的下一段识别 */
     private fun appendVoiceText(text: String) {
-        Diag.d("voice chunk=\"${text}\", len=${text.length}")
+        if (BuildConfig.DEBUG) Diag.d("voice chunk=\"${text}\", len=${text.length}")
         commitVoice(text)
         voiceCommitted.append(text)
         voiceChars += text.length
@@ -607,6 +613,7 @@ class VoiceController(private val host: Host) {
 
     /** 停止录音 → 识别最后一段 → 收尾 */
     fun finish() {
+        if (recognizing) return
         handler.removeCallbacks(autoStopVoice)
         handler.removeCallbacks(voiceTick)
         val tail = recorder.stop()
@@ -619,9 +626,11 @@ class VoiceController(private val host: Host) {
             // 否则用户会一直停在「正在识别」，图标也点不动。
             try {
                 withTimeoutOrNull(25_000) {
-                    runCatching { voiceJob?.join() }
+                    voiceJob?.join()
                     if (tail != null) transcribeChunk(tail)
                 } ?: Diag.d("voice tail timeout")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Diag.d("voice tail fail: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
@@ -685,8 +694,14 @@ class VoiceController(private val host: Host) {
         val provider = Prefs.activeProvider() ?: return
         if (!provider.ready) return
 
-        val fixed = withContext(Dispatchers.IO) {
-            runCatching { ReplyEngine.polish(provider, raw, Prefs.voiceLevel) }.getOrNull()
+        val fixed = try {
+            withContext(Dispatchers.IO) {
+                ReplyEngine.polish(provider, raw, Prefs.voiceLevel)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         } ?: return
 
         if (fixed.isEmpty() || fixed == raw) return
@@ -716,8 +731,14 @@ class VoiceController(private val host: Host) {
         val provider = Prefs.activeProvider() ?: return
         if (!provider.ready) return
 
-        val list = withContext(Dispatchers.IO) {
-            runCatching { ReplyEngine.alternatives(provider, raw, scene, 3) }.getOrNull()
+        val list = try {
+            withContext(Dispatchers.IO) {
+                ReplyEngine.alternatives(provider, raw, scene, 3)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         } ?: return
         val cleaned = list
             .map { it.trim().trim('"', '“', '”') }
@@ -728,7 +749,7 @@ class VoiceController(private val host: Host) {
         voiceAlts = cleaned
         // 备选比单一的「整理版」更有用，同一行让位给它
         voiceFix = null
-        Diag.d("voice alts: ${cleaned.joinToString(" | ").take(120)}")
+        if (BuildConfig.DEBUG) Diag.d("voice alts: ${cleaned.joinToString(" | ").take(120)}")
         host.refreshCandidates()
     }
 
@@ -802,8 +823,14 @@ class VoiceController(private val host: Host) {
         val target = Prefs.voiceTranslateTarget
         if (target.isBlank()) return
 
-        val translated = withContext(Dispatchers.IO) {
-            runCatching { ReplyEngine.translate(provider, raw, target) }.getOrNull()
+        val translated = try {
+            withContext(Dispatchers.IO) {
+                ReplyEngine.translate(provider, raw, target)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
         } ?: return
         if (translated.isBlank() || translated == raw) return
         if (translated.length > raw.length * 6 + 40) return
@@ -819,58 +846,6 @@ class VoiceController(private val host: Host) {
             voiceCommitted.append(translated)
         } else {
             Diag.e("translate apply failed", null)
-        }
-    }
-
-    /**
-     * 整段标点修正：把本轮语音上屏的文字交给 LLM 整理标点，再原位置替换。
-     *
-     * 为什么放在结束后而不是每段实时做：
-     * 分段识别时每段只有半句，缺乏上下文，实时加标点既慢又不准；
-     * 等整段说完再处理，模型能看到完整语义，质量高得多。
-     */
-    private suspend fun applyPunctuationPass() {
-        val raw = voiceCommitted.toString()
-        if (raw.length < 4) return
-        val provider = Prefs.activeProvider() ?: return
-        if (!provider.ready) return
-
-        val fixed = withContext(Dispatchers.IO) {
-            runCatching {
-                AiClient.chat(
-                    provider = provider,
-                    system = PUNCT_SYSTEM_PROMPT,
-                    user = raw,
-                    maxTokens = (raw.length * 2 + 64).coerceAtMost(2000),
-                    temperature = 0.05
-                ).trim()
-            }.getOrNull()
-        } ?: return
-
-        // 模型偶尔会顺手改字或加解释，长度差太多就放弃，宁可不改也不能弄坏原文
-        if (fixed.isEmpty()) return
-        if (fixed.length > raw.length * 2 + 20 || fixed.length < raw.length / 3) {
-            Diag.d("punct skipped: raw=${raw.length} fixed=${fixed.length}")
-            return
-        }
-        if (fixed == raw) return
-
-        // 替换前先确认「语音文本还在原处、没被用户改过」，
-        // 否则按长度删除会误删用户手动输入的内容
-        val (full, cursor) = voiceTarget() ?: return
-        if (cursor < raw.length || full.length < cursor) return
-        if (full.substring(cursor - raw.length, cursor) != raw) {
-            Diag.d("punct skipped: 文本已被用户改动")
-            return
-        }
-
-        if (replaceBeforeCursor(raw.length, fixed)) {
-            Diag.d("punct applied: ${raw.length} -> ${fixed.length}")
-            voiceChars = fixed.length
-            voiceCommitted.setLength(0)
-            voiceCommitted.append(fixed)
-        } else {
-            Diag.e("punct apply failed", null)
         }
     }
 

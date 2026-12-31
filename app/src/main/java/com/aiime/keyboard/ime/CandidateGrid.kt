@@ -12,6 +12,8 @@ import android.widget.TextView
 import com.aiime.keyboard.R
 import com.aiime.keyboard.databinding.ViewKeyboardBinding
 import com.aiime.keyboard.rime.RimeEngine
+import com.aiime.keyboard.theme.SkinDrawables
+import com.aiime.keyboard.theme.SkinManager
 import com.aiime.keyboard.ui.CjkFont
 
 /**
@@ -112,7 +114,7 @@ class CandidateGrid(private val host: Host, private val handler: Handler) {
         }
         row.addView(android.widget.ProgressBar(ctx, null, android.R.attr.progressBarStyleSmall).apply {
             isIndeterminate = true
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(host.color(R.color.accent))
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(SkinManager.palette().accent)
             layoutParams = LinearLayout.LayoutParams(host.dp(16), host.dp(16))
                 .apply { marginEnd = host.dp(8) }
         })
@@ -130,7 +132,7 @@ class CandidateGrid(private val host: Host, private val handler: Handler) {
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setBackgroundResource(R.drawable.bg_key)
+            background = SkinDrawables.key(SkinManager.palette())
             setPadding(host.dp(2), host.dp(9), host.dp(2), host.dp(9))
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
