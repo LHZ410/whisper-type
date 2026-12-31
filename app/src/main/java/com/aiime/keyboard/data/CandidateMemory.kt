@@ -2,7 +2,11 @@ package com.aiime.keyboard.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 记住「同一个编码下用户点了哪个候选」，下次同编码把这个词排到第一位。
@@ -18,77 +22,138 @@ object CandidateMemory {
 
     private const val MAX_KEYS = 2000      // 最多记忆多少个编码
     private const val MAX_PER_KEY = 12     // 每个编码最多记几个词
+    private const val SAVE_DEBOUNCE_MS = 2000L
 
     private lateinit var sp: SharedPreferences
 
-    /** 落盘线程：JSON 序列化不占主线程 */
-    private val SAVER = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    /** 保护 cache / blocked / 调度状态的锁；严禁在持 lock 时获取 writeLock */
+    private val lock = Any()
+
+    /** 串行化磁盘写入，保证 importRaw 与后台落盘不会乱序覆盖（锁序：writeLock -> lock） */
+    private val writeLock = Any()
+
+    /** 落盘线程：快照深拷贝与 JSON 序列化均不占主线程，并做防抖合并 */
+    private val SAVER = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "cand-memory-save").apply { isDaemon = true }
     }
 
     // schema|code -> (词 -> 次数)，内部顺序 = 旧的在前、最近选的在后
     private val cache = HashMap<String, LinkedHashMap<String, Int>>()
+    private var saveGen = 0L
+    private var pendingSave: ScheduledFuture<*>? = null
 
     fun init(context: Context) {
-        if (::sp.isInitialized) return
-        sp = SecurePrefs.openWithFallback(
-            context, "aiime_candidate_memory_enc", "aiime_candidate_memory"
-        )
-        load()
-        loadBlocked()
+        synchronized(lock) {
+            if (::sp.isInitialized) return
+            sp = SecurePrefs.openWithFallback(
+                context, "aiime_candidate_memory_enc", "aiime_candidate_memory"
+            )
+            loadLocked()
+            loadBlockedLocked()
+        }
     }
 
     private fun keyOf(schema: String, code: String): String = "$schema|$code"
 
-    private fun load() {
-        cache.clear()
-        val raw = sp.getString("memory", "{}") ?: "{}"
-        runCatching {
-            val obj = JSONObject(raw)
-            obj.keys().forEach { key ->
-                val inner = obj.optJSONObject(key) ?: return@forEach
-                val m = LinkedHashMap<String, Int>()
-                // JSONObject 不保证顺序，这里按次数升序灌进来，至少有稳定的初始顺序
-                val pairs = ArrayList<Pair<String, Int>>()
-                val keys = inner.keys()
-                while (keys.hasNext()) {
-                    val w = keys.next()
-                    pairs += w to inner.optInt(w)
-                }
-                pairs.sortedBy { it.second }.forEach { (w, n) -> m[w] = n }
-                if (m.isNotEmpty()) cache[key] = m
+    private fun parseMemory(raw: String): HashMap<String, LinkedHashMap<String, Int>> {
+        val text = raw.trim().ifBlank { "{}" }
+        val obj = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("候选记忆 JSON 格式无效", e)
+        }
+        val parsed = HashMap<String, LinkedHashMap<String, Int>>()
+        val objKeys = obj.keys()
+        while (objKeys.hasNext()) {
+            val key = objKeys.next()
+            val inner = obj.optJSONObject(key) ?: continue
+            val pairs = ArrayList<Pair<String, Int>>()
+            val innerKeys = inner.keys()
+            while (innerKeys.hasNext()) {
+                val w = innerKeys.next()
+                pairs.add(w to inner.optInt(w))
+            }
+            if (pairs.isNotEmpty()) {
+                // JSONObject 不保证顺序，按次数升序灌入以得到稳定的初始顺序
+                pairs.sortBy { it.second }
+                val m = LinkedHashMap<String, Int>(pairs.size)
+                for ((w, n) in pairs) m[w] = n
+                parsed[key] = m
             }
         }
+        return parsed
+    }
+
+    private fun buildMemoryJson(snapshot: Map<String, Map<String, Int>>): String {
+        val obj = JSONObject()
+        snapshot.entries
+            .sortedByDescending { e -> e.value.values.sum() }
+            .take(MAX_KEYS)
+            .forEach { (key, m) ->
+                val inner = JSONObject()
+                m.entries.sortedByDescending { it.value }.take(MAX_PER_KEY)
+                    .forEach { inner.put(it.key, it.value) }
+                obj.put(key, inner)
+            }
+        return obj.toString()
+    }
+
+    private fun loadLocked() {
+        cache.clear()
+        val raw = sp.getString("memory", "{}") ?: "{}"
+        runCatching { cache.putAll(parseMemory(raw)) }
     }
 
     /** 导出学习数据（整体 JSON 字符串），用于换机备份 */
-    fun exportRaw(): String = if (::sp.isInitialized) sp.getString("memory", "{}") ?: "{}" else "{}"
-
-    /** 覆盖导入学习数据并重载 */
-    fun importRaw(raw: String) {
-        if (!::sp.isInitialized) return
-        sp.edit().putString("memory", raw).apply()
-        load()
+    fun exportRaw(): String {
+        val snapshot = synchronized(lock) {
+            if (!::sp.isInitialized) return "{}"
+            cache.mapValues { LinkedHashMap(it.value) }
+        }
+        return buildMemoryJson(snapshot)
     }
 
-    private fun save() {
-        if (!::sp.isInitialized) return
-        // 序列化放到后台：最多 2000 个编码 × 12 个词，在主线程上拼 JSON
-        // 正好卡在「点了候选该立刻上屏」的那一帧。这里做快照后在单线程里写。
-        val snapshot = cache.mapValues { LinkedHashMap(it.value) }
-        SAVER.execute {
-            runCatching {
-                val obj = JSONObject()
-                snapshot.entries
-                    .sortedByDescending { e -> e.value.values.sum() }
-                    .take(MAX_KEYS)
-                    .forEach { (key, m) ->
-                        val inner = JSONObject()
-                        m.entries.sortedByDescending { it.value }.take(MAX_PER_KEY)
-                            .forEach { inner.put(it.key, it.value) }
-                        obj.put(key, inner)
-                    }
-                sp.edit().putString("memory", obj.toString()).apply()
+    /** 覆盖导入学习数据：先校验 JSON，再取消旧的防抖写盘并同步落盘 */
+    fun importRaw(raw: String) {
+        val parsed = parseMemory(raw)
+        val normalized = buildMemoryJson(parsed)
+        synchronized(writeLock) {
+            val prefs = synchronized(lock) {
+                if (!::sp.isInitialized) return
+                saveGen++
+                pendingSave?.cancel(false)
+                pendingSave = null
+                cache.clear()
+                cache.putAll(parsed)
+                sp
+            }
+            prefs.edit().putString("memory", normalized).commit()
+        }
+    }
+
+    private fun scheduleSave() {
+        synchronized(lock) {
+            if (!::sp.isInitialized) return
+            val gen = ++saveGen
+            pendingSave?.cancel(false)
+            pendingSave = SAVER.schedule({ flushMemory(gen) }, SAVE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun flushMemory(gen: Long) {
+        val snapshot = synchronized(lock) {
+            if (!::sp.isInitialized || gen != saveGen) return
+            cache.mapValues { LinkedHashMap(it.value) }
+        }
+        runCatching {
+            val encoded = buildMemoryJson(snapshot)
+            synchronized(writeLock) {
+                val currentGen = synchronized(lock) {
+                    if (!::sp.isInitialized) return
+                    saveGen
+                }
+                if (gen != currentGen) return
+                sp.edit().putString("memory", encoded).apply()
             }
         }
     }
@@ -96,37 +161,61 @@ object CandidateMemory {
     /** 记录一次选择：编码 [code] 下选了 [word]。 */
     fun remember(schema: String, code: String, word: String) {
         if (code.isBlank() || word.isBlank()) return
-        val m = cache.getOrPut(keyOf(schema, code)) { LinkedHashMap() }
-        // 先删再插，等于把它挪到队尾，用来表达「最近选过」
-        val n = (m.remove(word) ?: 0) + 1
-        m[word] = n
-        save()
+        synchronized(lock) {
+            val m = cache.getOrPut(keyOf(schema, code)) { LinkedHashMap() }
+            // 先删再插，等于把它挪到队尾，用来表达「最近选过」
+            val n = (m.remove(word) ?: 0) + 1
+            m[word] = n
+        }
+        scheduleSave()
     }
 
     /** 该编码下用户选过的词：次数多的在前，同次数最近选的在前，最多 [limit] 条。 */
     fun picks(schema: String, code: String, limit: Int = 6): List<String> {
-        if (code.isBlank()) return emptyList()
-        val m = cache[keyOf(schema, code)] ?: return emptyList()
-        if (m.isEmpty()) return emptyList()
-        // reversed 让「最近」在前，随后稳定排序按次数降序，次数相同就保持最近优先
-        return m.entries.reversed()
-            .sortedByDescending { it.value }
-            .take(limit)
-            .map { it.key }
+        if (code.isBlank() || limit <= 0) return emptyList()
+        synchronized(lock) {
+            val m = cache[keyOf(schema, code)] ?: return emptyList()
+            if (m.isEmpty()) return emptyList()
+            if (m.size == 1) return listOf(m.keys.first())
+            // 直接维护前 limit 个最优词（次数降序，同次数按最近插入优先），避免 reversed+全量排序+map 多轮分配
+            val cap = minOf(limit, m.size)
+            val bestWords = arrayOfNulls<String>(cap)
+            val bestCounts = IntArray(cap)
+            var size = 0
+            for ((word, count) in m) {
+                var pos = size
+                while (pos > 0 && count >= bestCounts[pos - 1]) {
+                    if (pos < cap) {
+                        bestWords[pos] = bestWords[pos - 1]
+                        bestCounts[pos] = bestCounts[pos - 1]
+                    }
+                    pos--
+                }
+                if (pos < cap) {
+                    bestWords[pos] = word
+                    bestCounts[pos] = count
+                    if (size < cap) size++
+                }
+            }
+            return List(size) { bestWords[it]!! }
+        }
     }
 
     // region 候选屏蔽（长按候选「不再推荐」）
 
     /** schema|code -> 被屏蔽的词。和选择记忆分开存，用户清空学习记录时不至于连屏蔽一起忘了。 */
     private val blocked = HashMap<String, MutableSet<String>>()
+    private var blockedGen = 0L
+    private var pendingBlockedSave: ScheduledFuture<*>? = null
 
-    private fun loadBlocked() {
+    private fun loadBlockedLocked() {
         blocked.clear()
-        if (!::sp.isInitialized) return
         runCatching {
             val obj = JSONObject(sp.getString("blocked", "{}") ?: "{}")
-            obj.keys().forEach { key ->
-                val arr = obj.optJSONArray(key) ?: return@forEach
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val arr = obj.optJSONArray(key) ?: continue
                 val set = LinkedHashSet<String>()
                 for (i in 0 until arr.length()) set.add(arr.optString(i))
                 if (set.isNotEmpty()) blocked[key] = set
@@ -134,18 +223,35 @@ object CandidateMemory {
         }
     }
 
-    private fun saveBlocked() {
-        if (!::sp.isInitialized) return
-        val snapshot = blocked.mapValues { LinkedHashSet(it.value) }
-        SAVER.execute {
-            runCatching {
-                val obj = JSONObject()
-                snapshot.forEach { (key, set) ->
-                    val arr = org.json.JSONArray()
-                    set.forEach { arr.put(it) }
-                    obj.put(key, arr)
+    private fun scheduleBlockedSave() {
+        synchronized(lock) {
+            if (!::sp.isInitialized) return
+            val gen = ++blockedGen
+            pendingBlockedSave?.cancel(false)
+            pendingBlockedSave = SAVER.schedule({ flushBlocked(gen) }, SAVE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun flushBlocked(gen: Long) {
+        val snapshot = synchronized(lock) {
+            if (!::sp.isInitialized || gen != blockedGen) return
+            blocked.mapValues { LinkedHashSet(it.value) }
+        }
+        runCatching {
+            val obj = JSONObject()
+            snapshot.forEach { (key, set) ->
+                val arr = JSONArray()
+                set.forEach { arr.put(it) }
+                obj.put(key, arr)
+            }
+            val encoded = obj.toString()
+            synchronized(writeLock) {
+                val currentGen = synchronized(lock) {
+                    if (!::sp.isInitialized) return
+                    blockedGen
                 }
-                sp.edit().putString("blocked", obj.toString()).apply()
+                if (gen != currentGen) return
+                sp.edit().putString("blocked", encoded).apply()
             }
         }
     }
@@ -153,7 +259,9 @@ object CandidateMemory {
     /** 这个词在这个编码下被用户长按删掉过：候选里不再出现。 */
     fun isBlocked(schema: String, code: String, word: String): Boolean {
         if (code.isBlank() || word.isBlank()) return false
-        return blocked[keyOf(schema, code)]?.contains(word) == true
+        synchronized(lock) {
+            return blocked[keyOf(schema, code)]?.contains(word) == true
+        }
     }
 
     /**
@@ -162,15 +270,12 @@ object CandidateMemory {
      */
     fun block(schema: String, code: String, word: String) {
         if (code.isBlank() || word.isBlank()) return
-        blocked.getOrPut(keyOf(schema, code)) { LinkedHashSet() }.add(word)
-        cache[keyOf(schema, code)]?.remove(word)
-        saveBlocked()
-        save()
-    }
-
-    /** 恢复所有屏蔽词（设置里「恢复候选」用）。 */
-    fun clearBlocked() {
-        blocked.clear()
-        saveBlocked()
+        val key = keyOf(schema, code)
+        synchronized(lock) {
+            blocked.getOrPut(key) { LinkedHashSet() }.add(word)
+            cache[key]?.remove(word)
+        }
+        scheduleBlockedSave()
+        scheduleSave()
     }
 }

@@ -13,7 +13,10 @@ object PinyinGuess {
 
     private const val T9 = "22233344455566677778889999"
 
+    @Volatile
     private var charReadings: Map<Char, List<String>>? = null
+
+    private val loadLock = Any()
 
     fun digitsOf(code: String): String {
         val sb = StringBuilder()
@@ -26,17 +29,22 @@ object PinyinGuess {
 
     fun ensureLoaded(context: Context) {
         if (charReadings != null) return
-        val map = HashMap<Char, List<String>>()
-        runCatching {
-            context.assets.open("rime/char_pinyin.txt").bufferedReader().forEachLine { line ->
-                if (line.isBlank() || line.startsWith("#")) return@forEachLine
-                val parts = line.split('\t')
-                if (parts.size < 2) return@forEachLine
-                val ch = parts[0].firstOrNull() ?: return@forEachLine
-                map[ch] = parts[1].split(',')
+        synchronized(loadLock) {
+            if (charReadings != null) return
+            val map = HashMap<Char, List<String>>()
+            runCatching {
+                context.assets.open("rime/char_pinyin.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        if (line.isBlank() || line.startsWith("#")) return@forEach
+                        val parts = line.split('\t')
+                        if (parts.size < 2) return@forEach
+                        val ch = parts[0].firstOrNull() ?: return@forEach
+                        map[ch] = parts[1].split(',')
+                    }
+                }
             }
+            charReadings = map
         }
-        charReadings = map
     }
 
     /**

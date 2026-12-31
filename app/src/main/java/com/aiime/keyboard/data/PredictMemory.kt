@@ -3,6 +3,9 @@ package com.aiime.keyboard.data
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * 记忆用户的联想选择习惯。
@@ -16,81 +19,131 @@ object PredictMemory {
 
     private const val MAX_KEYS = 2000      // 最多记忆多少个前文 key
     private const val MAX_PER_KEY = 8      // 每个 key 最多记几个词
+    private const val SAVE_DEBOUNCE_MS = 2000L
 
     private lateinit var sp: SharedPreferences
 
-    /** 落盘线程：JSON 序列化不占主线程 */
-    private val SAVER = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+    /** 落盘线程：JSON 序列化不占主线程，并做防抖合并 */
+    private val SAVER = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "predict-memory-save").apply { isDaemon = true }
     }
 
     // key -> 词 -> 次数
     private val cache = HashMap<String, MutableMap<String, Int>>()
 
-    /**
-     * 保护 [cache] 的锁。
-     *
-     * 上屏时 `record()` 在主线程改 map，落盘线程要遍历整张表做快照。
-     * 无锁的话会撞 ConcurrentModificationException；而把「快照拷贝」留在主线程做
-     * （旧实现 `cache.mapValues { HashMap(it.value) }`）在重度用户身上是
-     * 2000 key × 8 词 ≈ 1.6 万个条目的深拷贝，每次上屏都要付一次。
-     * 现在改由落盘线程持锁拷贝，主线程只在写入那一瞬间持锁。
-     */
+    /** 保护 [cache] 与调度状态的锁；严禁在持 lock 时获取 writeLock */
     private val lock = Any()
 
-    fun init(context: Context) {
-        if (::sp.isInitialized) return
-        sp = SecurePrefs.openWithFallback(
-            context, "aiime_predict_memory_enc", "aiime_predict_memory"
-        )
-        load()
-    }
+    /** 串行化磁盘写入，保证 importRaw 不会被排队中的旧落盘任务覆盖（锁序：writeLock -> lock） */
+    private val writeLock = Any()
 
-    private fun load() {
-        val raw = sp.getString("memory", "{}") ?: "{}"
+    private var saveGen = 0L
+    private var pendingSave: ScheduledFuture<*>? = null
+
+    fun init(context: Context) {
         synchronized(lock) {
-            cache.clear()
-            runCatching {
-                val obj = JSONObject(raw)
-                obj.keys().forEach { key ->
-                    val inner = obj.optJSONObject(key) ?: return@forEach
-                    val m = HashMap<String, Int>()
-                    inner.keys().forEach { w -> m[w] = inner.optInt(w) }
-                    if (m.isNotEmpty()) cache[key] = m
-                }
-            }
+            if (::sp.isInitialized) return
+            sp = SecurePrefs.openWithFallback(
+                context, "aiime_predict_memory_enc", "aiime_predict_memory"
+            )
+            loadLocked()
         }
     }
 
-    /** 导出学习数据（整体 JSON 字符串），用于换机备份 */
-    fun exportRaw(): String = if (::sp.isInitialized) sp.getString("memory", "{}") ?: "{}" else "{}"
-
-    /** 覆盖导入学习数据并重载 */
-    fun importRaw(raw: String) {
-        if (!::sp.isInitialized) return
-        sp.edit().putString("memory", raw).apply()
-        load()
+    private fun parseMemory(raw: String): HashMap<String, MutableMap<String, Int>> {
+        val text = raw.trim().ifBlank { "{}" }
+        val obj = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            throw IllegalArgumentException("联想记忆 JSON 格式无效", e)
+        }
+        val parsed = HashMap<String, MutableMap<String, Int>>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val inner = obj.optJSONObject(key) ?: continue
+            val m = HashMap<String, Int>()
+            val innerKeys = inner.keys()
+            while (innerKeys.hasNext()) {
+                val w = innerKeys.next()
+                m[w] = inner.optInt(w)
+            }
+            if (m.isNotEmpty()) parsed[key] = m
+        }
+        return parsed
     }
 
-    private fun save() {
-        // 快照交给落盘线程：主线程上屏那一帧不做任何 O(n) 遍历
-        SAVER.execute {
-            val snapshot = synchronized(lock) {
-                cache.mapValues { HashMap(it.value) }
+    private fun buildMemoryJson(snapshot: Map<String, Map<String, Int>>): String {
+        val obj = JSONObject()
+        val sortedKeys = snapshot.entries
+            .sortedByDescending { it.value.values.sum() }
+            .take(MAX_KEYS)
+        for ((key, m) in sortedKeys) {
+            val inner = JSONObject()
+            m.entries.sortedByDescending { it.value }.take(MAX_PER_KEY)
+                .forEach { inner.put(it.key, it.value) }
+            obj.put(key, inner)
+        }
+        return obj.toString()
+    }
+
+    private fun loadLocked() {
+        cache.clear()
+        val raw = sp.getString("memory", "{}") ?: "{}"
+        runCatching { cache.putAll(parseMemory(raw)) }
+    }
+
+    /** 导出学习数据（整体 JSON 字符串），用于换机备份 */
+    fun exportRaw(): String {
+        val snapshot = synchronized(lock) {
+            if (!::sp.isInitialized) return "{}"
+            cache.mapValues { HashMap(it.value) }
+        }
+        return buildMemoryJson(snapshot)
+    }
+
+    /** 覆盖导入学习数据：先校验 JSON，再取消旧的防抖写盘并同步落盘 */
+    fun importRaw(raw: String) {
+        val parsed = parseMemory(raw)
+        val normalized = buildMemoryJson(parsed)
+        synchronized(writeLock) {
+            val prefs = synchronized(lock) {
+                if (!::sp.isInitialized) return
+                saveGen++
+                pendingSave?.cancel(false)
+                pendingSave = null
+                cache.clear()
+                cache.putAll(parsed)
+                sp
             }
-            runCatching {
-                val obj = JSONObject()
-                // 只存 top N 个 key，控制体积
-                val sortedKeys = snapshot.entries
-                    .sortedByDescending { it.value.values.sum() }
-                    .take(MAX_KEYS)
-                for ((key, m) in sortedKeys) {
-                    val inner = JSONObject()
-                    m.entries.sortedByDescending { it.value }.take(MAX_PER_KEY)
-                        .forEach { inner.put(it.key, it.value) }
-                    obj.put(key, inner)
+            prefs.edit().putString("memory", normalized).commit()
+        }
+    }
+
+    private fun scheduleSave() {
+        synchronized(lock) {
+            if (!::sp.isInitialized) return
+            val gen = ++saveGen
+            pendingSave?.cancel(false)
+            pendingSave = SAVER.schedule({ flush(gen) }, SAVE_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun flush(gen: Long) {
+        // 快照交给落盘线程：主线程上屏那一帧不做任何 O(n) 遍历
+        val snapshot = synchronized(lock) {
+            if (!::sp.isInitialized || gen != saveGen) return
+            cache.mapValues { HashMap(it.value) }
+        }
+        runCatching {
+            val encoded = buildMemoryJson(snapshot)
+            synchronized(writeLock) {
+                val currentGen = synchronized(lock) {
+                    if (!::sp.isInitialized) return
+                    saveGen
                 }
-                sp.edit().putString("memory", obj.toString()).apply()
+                if (gen != currentGen) return
+                sp.edit().putString("memory", encoded).apply()
             }
         }
     }
@@ -102,7 +155,7 @@ object PredictMemory {
             val m = cache.getOrPut(prefix) { HashMap() }
             m[word] = (m[word] ?: 0) + 1
         }
-        save()
+        scheduleSave()
     }
 
     /**
@@ -114,13 +167,15 @@ object PredictMemory {
      * 本地纠错那边会传 2。
      */
     fun hotWords(limit: Int = 30, minCount: Int = 1): List<String> {
-        if (cache.isEmpty()) return emptyList()
         val counter = HashMap<String, Int>()
-        cache.values.forEach { m ->
-            m.forEach { (raw, count) ->
-                // 联想词可能带前导空格（用户打字时常先敲空格），热词要去掉
-                val word = raw.trim()
-                if (word.length in 2..8) counter[word] = (counter[word] ?: 0) + count
+        synchronized(lock) {
+            if (cache.isEmpty()) return emptyList()
+            cache.values.forEach { m ->
+                m.forEach { (raw, count) ->
+                    // 联想词可能带前导空格（用户打字时常先敲空格），热词要去掉
+                    val word = raw.trim()
+                    if (word.length in 2..8) counter[word] = (counter[word] ?: 0) + count
+                }
             }
         }
         return counter.entries
@@ -135,7 +190,11 @@ object PredictMemory {
      * 供 PredictEngine 把用户习惯排在联想候选最前面。
      */
     fun topPicks(prefix: String, limit: Int = 4): List<String> {
-        val m = cache[prefix] ?: return emptyList()
-        return m.entries.sortedByDescending { it.value }.take(limit).map { it.key }
+        if (limit <= 0) return emptyList()
+        synchronized(lock) {
+            val m = cache[prefix] ?: return emptyList()
+            if (m.isEmpty()) return emptyList()
+            return m.entries.sortedByDescending { it.value }.take(limit).map { it.key }
+        }
     }
 }

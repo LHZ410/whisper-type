@@ -3,10 +3,12 @@ package com.aiime.keyboard.rime
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
 import com.aiime.keyboard.data.Prefs
 import com.osfans.trime.core.Rime
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -101,7 +103,9 @@ object RimeEngine {
             onDone?.invoke(true)
             return
         }
-        if (onDone != null) pendingCallbacks += onDone
+        if (onDone != null) {
+            synchronized(pendingCallbacks) { pendingCallbacks += onDone }
+        }
         if (!preparing.compareAndSet(false, true)) return
         state = State.PREPARING
         val app = context.applicationContext
@@ -121,8 +125,10 @@ object RimeEngine {
                 // 首次部署失败后 preparing 永远是 true，后续 prepareAsync 直接 return，
                 // 进程不重启就再也恢复不了（用户要等到第二天系统杀进程才正常）。
                 preparing.set(false)
-                pendingCallbacks.forEach { runCatching { it(ok) } }
-                pendingCallbacks.clear()
+                val callbacks = synchronized(pendingCallbacks) {
+                    pendingCallbacks.toList().also { pendingCallbacks.clear() }
+                }
+                callbacks.forEach { runCatching { it(ok) } }
                 if (!ok && failStreak <= MAX_AUTO_RETRY) {
                     main.postDelayed({ prepareAsync(app) }, 500L * failStreak)
                 }
@@ -144,8 +150,12 @@ object RimeEngine {
             File(shared, "build").deleteRecursively()
             shared.deleteRecursively()
             shared.mkdirs()
-            copyAssetDir(context, "rime", shared)
-            Prefs.rimeAssetVersion = ASSET_VERSION
+            if (copyAssetDir(context, "rime", shared)) {
+                Prefs.rimeAssetVersion = ASSET_VERSION
+            } else {
+                Diag.e("rime assets copy incomplete; version not updated")
+                return false
+            }
         }
         Rime.startupRime(shared.absolutePath, user.absolutePath, SCHEMA_VERSION, true)
         Rime.setRimeOption("ascii_mode", !Prefs.chineseMode)
@@ -161,7 +171,7 @@ object RimeEngine {
         }
         Prefs.rimeSchema = current.ifEmpty { target }
         schemaId = Prefs.rimeSchema
-        Diag.d("rime ready, schemas=$schemas, current=$current")
+        if (BuildConfig.DEBUG) Diag.d("rime ready, schemas=$schemas, current=$current")
         return true
     }
 
@@ -170,18 +180,36 @@ object RimeEngine {
         return runCatching { Rime.getCurrentRimeSchema() }.getOrDefault("")
     }
 
-    private fun copyAssetDir(context: Context, assetPath: String, dest: File) {
-        val children = context.assets.list(assetPath).orEmpty()
+    private fun copyAssetDir(context: Context, assetPath: String, dest: File): Boolean {
+        val children = runCatching { context.assets.list(assetPath) }.getOrElse {
+            Diag.e("copyAsset list failed: $assetPath", it)
+            return false
+        }.orEmpty()
         if (children.isEmpty()) {
-            runCatching {
+            // char_pinyin.txt 由 PinyinGuess 直接从 assets 读取，无需拷进 Rime 目录
+            if (dest.name == "char_pinyin.txt") return true
+            return runCatching {
+                dest.parentFile?.mkdirs()
                 context.assets.open(assetPath).use { input ->
                     dest.outputStream().use { output -> input.copyTo(output) }
                 }
-            }
-            return
+                true
+            }.onFailure {
+                Diag.e("copyAsset failed: $assetPath", it)
+            }.getOrDefault(false)
         }
-        dest.mkdirs()
-        children.forEach { name -> copyAssetDir(context, "$assetPath/$name", File(dest, name)) }
+        if (!dest.exists() && !dest.mkdirs()) {
+            Diag.e("copyAsset mkdirs failed: ${dest.path}")
+            return false
+        }
+        var allOk = true
+        for (name in children) {
+            if (assetPath == "rime" && name == "char_pinyin.txt") continue
+            if (!copyAssetDir(context, "$assetPath/$name", File(dest, name))) {
+                allOk = false
+            }
+        }
+        return allOk
     }
 
     // region 输入
@@ -201,7 +229,6 @@ object RimeEngine {
         if (!isReady) return ""
         return runCatching {
             val ctx = Rime.getRimeContext() ?: return ""
-            @Suppress("SENSELESS_COMPARISON")
             val comp = ctx.composition ?: return ""
             if (comp.length <= 0) "" else comp.preedit.orEmpty()
         }.getOrDefault("")
@@ -259,21 +286,14 @@ object RimeEngine {
     fun composition(): Composition? {
         if (!isReady) return null
         val ctx = runCatching { Rime.getRimeContext() }.getOrNull() ?: return null
-        // JNI 在「刚清空组合 / 正在收键盘」时会把数组返回成 null，
-        // Kotlin 的非空声明拦不住，这里必须显式判空，否则 .map 会 NPE 崩进程
-        @Suppress("SENSELESS_COMPARISON")
-        val comp = ctx.composition
-        if (comp == null) return null
-        @Suppress("SENSELESS_COMPARISON")
+        // JNI 在「刚清空组合 / 正在收键盘」时会把字段或数组返回成 null，显式判空防 NPE
+        val comp = ctx.composition ?: return null
         val menu = ctx.menu
         val pageNumber = menu?.pageNumber ?: 0
         val isLastPage = menu?.isLastPage ?: true
         val pageSize = menu?.pageSize?.takeIf { it > 0 } ?: 6
-        @Suppress("SENSELESS_COMPARISON")
         val raw = menu?.candidates
-        if (raw == null) {
-            return Composition("", emptyList(), pageNumber, isLastPage, pageSize)
-        }
+            ?: return Composition("", emptyList(), pageNumber, isLastPage, pageSize)
         val preedit = if (comp.length > 0) comp.preedit.orEmpty() else ""
         // 候选数组按页大小定长分配，末页剩余位置是空串。只滤 null 会留下这些空槽，
         // 网格里就是一排空白格；滤掉它们但要记住原始下标，上屏还得靠下标选字。
@@ -281,11 +301,14 @@ object RimeEngine {
         // 另外要滤掉「系统字体没有字形」的候选：Rime 会给出扩展区生僻字，
         // 系统字体渲染不出，格子有底色却看不到字，观感就是一片空格。
         val list = raw.mapIndexedNotNull { idx, item ->
-            val text = item?.text.orEmpty()
+            if (item == null) return@mapIndexedNotNull null
+            val text = item.text.orEmpty()
             when {
                 text.isBlank() -> null
                 isVisiblyEmpty(text) -> {
-                    Diag.d("cand invisible at $idx: " + text.map { "U+%04X".format(it.code) })
+                    if (BuildConfig.DEBUG) {
+                        Diag.d("cand invisible at $idx: " + text.map { "U+%04X".format(Locale.ROOT, it.code) })
+                    }
                     null
                 }
                 else -> Candidate(text, item.comment.orEmpty(), idx)
@@ -299,10 +322,10 @@ object RimeEngine {
     fun candidates(limit: Int = 6): List<Candidate> {
         if (!isReady) return emptyList()
         return runCatching {
-            @Suppress("SENSELESS_COMPARISON")
             val arr = Rime.getRimeCandidates(0, limit) ?: return emptyList()
             arr.mapIndexedNotNull { idx, item ->
-                val text = item?.text.orEmpty()
+                if (item == null) return@mapIndexedNotNull null
+                val text = item.text.orEmpty()
                 if (text.isBlank()) null else Candidate(text, item.comment.orEmpty(), idx)
             }
         }.getOrDefault(emptyList())
@@ -313,13 +336,11 @@ object RimeEngine {
      * 有些候选槽里塞的是 \u200B、\uFE0F 这类，isBlank() 判不出来，
      * 渲染出来就是一个有底色但看不见字的空格子。
      */
-    private fun isVisiblyEmpty(text: String): Boolean {
-        val visible = text.filter { ch ->
-            ch.code >= 0x20 &&
-                ch != '\u200B' && ch != '\u200C' && ch != '\u200D' && ch != '\uFEFF' &&
-                ch !in '\uFE00'..'\uFE0F'
-        }
-        return visible.isBlank()
+    private fun isVisiblyEmpty(text: String): Boolean = text.all { ch ->
+        ch.isWhitespace() ||
+            ch.code < 0x20 ||
+            ch == '\u200B' || ch == '\u200C' || ch == '\u200D' || ch == '\uFEFF' ||
+            ch in '\uFE00'..'\uFE0F'
     }
 
     fun selectOnPage(index: Int): Boolean {
@@ -327,29 +348,15 @@ object RimeEngine {
         return runCatching { Rime.selectRimeCandidateOnCurrentPage(index) }.getOrDefault(false)
     }
 
-    /** 当前页号（0 起）。展开多行候选时用来算绝对下标落在哪一页。 */
-    fun currentPage(): Int {
-        if (!isReady) return 0
-        return runCatching {
-            @Suppress("SENSELESS_COMPARISON")
-            val menu = Rime.getRimeContext()?.menu
-            menu?.pageNumber ?: 0
-        }.getOrDefault(0)
+    fun pageNext(): Boolean {
+        if (!isReady) return false
+        return runCatching { Rime.changeRimeCandidatePage(false) }.getOrDefault(false)
     }
 
-    /** 从整张菜单的任意位置取候选：startIndex 是绝对下标，不是页内下标。 */
-    fun candidatesFrom(startIndex: Int, limit: Int): List<Candidate> {
-        if (!isReady) return emptyList()
-        return runCatching {
-            @Suppress("SENSELESS_COMPARISON")
-            val arr = Rime.getRimeCandidates(startIndex, limit) ?: return emptyList()
-            arr.filterNotNull().map { Candidate(it.text.orEmpty(), it.comment.orEmpty()) }
-        }.getOrDefault(emptyList())
+    fun pagePrev(): Boolean {
+        if (!isReady) return false
+        return runCatching { Rime.changeRimeCandidatePage(true) }.getOrDefault(false)
     }
-
-    fun pageNext(): Boolean = runCatching { Rime.changeRimeCandidatePage(false) }.getOrDefault(false)
-
-    fun pagePrev(): Boolean = runCatching { Rime.changeRimeCandidatePage(true) }.getOrDefault(false)
 
     fun clearComposition() {
         if (!isReady) return
@@ -387,7 +394,7 @@ object RimeEngine {
     fun selectSchema(id: String): Boolean {
         if (!isReady) return false
         val ok = runCatching { Rime.selectRimeSchema(id) }.getOrDefault(false)
-        Diag.d("selectSchema $id ok=$ok layout=${Prefs.keyboardLayout}")
+        if (BuildConfig.DEBUG) Diag.d("selectSchema $id ok=$ok layout=${Prefs.keyboardLayout}")
         if (ok) {
             schemaId = id
             Prefs.rimeSchema = id
@@ -396,7 +403,7 @@ object RimeEngine {
             if (!id.startsWith("t9") && Prefs.keyboardLayout != Prefs.LAYOUT_QWERTY) {
                 Prefs.keyboardLayout = Prefs.LAYOUT_QWERTY
             }
-            Rime.setRimeOption("ascii_mode", !Prefs.chineseMode)
+            runCatching { Rime.setRimeOption("ascii_mode", !Prefs.chineseMode) }
         }
         return ok
     }
@@ -451,12 +458,9 @@ object RimeEngine {
     /** 键盘码：Rime 用 X11 keysym，ASCII 字符直接取码。 */
     fun keyCodeOf(char: Char): Int = when (char) {
         in 'a'..'z', in 'A'..'Z' -> char.lowercaseChar().code
-        in '0'..'9' -> char.code
         else -> char.code
     }
 
     const val KEY_SPACE = 0x20
     const val KEY_BACKSPACE = 0xFF08
-    const val KEY_RETURN = 0xFF0D
-    const val KEY_ESCAPE = 0xFF1B
 }

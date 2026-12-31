@@ -2,6 +2,7 @@ package com.aiime.keyboard.context
 
 import android.content.Context
 import android.view.accessibility.AccessibilityNodeInfo
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
 
 /**
@@ -35,6 +36,9 @@ object ScreenTextExtractor {
     private val numberLikePattern = Regex("^[\\d.,%:：\\s+\\-]+$")
     /** 网速/流量条：0.51 KB/S、128 KB/s —— 状态栏里 OCR 出来的残字 */
     private val ratePattern = Regex("^\\d+(\\.\\d+)?\\s*[KMG]?B(/S)?$", RegexOption.IGNORE_CASE)
+    private val multiSpacePattern = Regex("\\s+")
+    private val digitsOnlyPattern = Regex("^\\d+$")
+    private val punctuationOnlyPattern = Regex("^[+\\-*/=,.!?…、。！？，]+$")
     private val noise = setOf(
         "发送", "按住说话", "按住 说话", "表情", "更多", "返回", "取消", "确定", "完成", "搜索",
         "微信", "通讯录", "发现", "我", "消息", "朋友圈", "视频号", "小程序", "扫一扫", "听筒模式",
@@ -83,14 +87,25 @@ object ScreenTextExtractor {
         visit(root, all, draft, 0, intArrayOf(500))
 
         val container = findListContainer(root)
-        Diag.d("extract pkg=$pkg container=${container?.className?.toString()?.substringAfterLast('.') ?: "none"} " +
-            "visible=${container?.isVisibleToUser}")
-        val rawLines = if (container != null) {
-            val lines = ArrayList<String>()
-            visit(container, lines, StringBuilder(), 0, intArrayOf(400))
-            lines
-        } else {
-            all
+        val rawLines = try {
+            if (BuildConfig.DEBUG) {
+                Diag.d(
+                    "extract pkg=$pkg container=${container?.className?.toString()?.substringAfterLast('.') ?: "none"} " +
+                        "visible=${container?.isVisibleToUser}"
+                )
+            }
+            if (container != null) {
+                val lines = ArrayList<String>()
+                visit(container, lines, StringBuilder(), 0, intArrayOf(400))
+                lines
+            } else {
+                all
+            }
+        } finally {
+            if (container != null && container !== root) {
+                @Suppress("DEPRECATION")
+                container.recycle()
+            }
         }
 
         val lines = clean(rawLines)
@@ -136,10 +151,16 @@ object ScreenTextExtractor {
             if (desc.isNotEmpty() && desc.length <= 30) out.add(desc)
         }
 
-        if (node.childCount == 0) return
-        for (i in 0 until node.childCount) {
+        val count = node.childCount
+        if (count == 0) return
+        for (i in 0 until count) {
             val child = node.getChild(i) ?: continue
-            visit(child, out, draft, depth + 1, budget)
+            try {
+                visit(child, out, draft, depth + 1, budget)
+            } finally {
+                @Suppress("DEPRECATION")
+                child.recycle()
+            }
         }
     }
 
@@ -149,32 +170,77 @@ object ScreenTextExtractor {
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
-        while (queue.isNotEmpty() && visited++ < 400) {
-            val (node, depth) = queue.removeFirst()
-            if (depth > 25) continue
-            val cls = node.className?.toString().orEmpty()
-            if (listClasses.any { cls.contains(it) } && node.isVisibleToUser) {
-                val score = textLength(node, intArrayOf(300))
-                if (score > bestScore) {
-                    bestScore = score
-                    best = node
+        try {
+            while (queue.isNotEmpty() && visited++ < 400) {
+                val (node, depth) = queue.removeFirst()
+                var keep = (node === root)
+                try {
+                    if (depth <= 25) {
+                        val cls = node.className?.toString().orEmpty()
+                        if (listClasses.any { cls.contains(it) } && node.isVisibleToUser) {
+                            val score = textLength(node, intArrayOf(300))
+                            if (score > bestScore) {
+                                val prev = best
+                                if (prev != null && prev !== root) {
+                                    @Suppress("DEPRECATION")
+                                    prev.recycle()
+                                }
+                                bestScore = score
+                                best = node
+                                keep = true
+                            }
+                        }
+                        if (depth < 25) {
+                            val count = node.childCount
+                            for (i in 0 until count) {
+                                val child = node.getChild(i) ?: continue
+                                queue.add(child to depth + 1)
+                            }
+                        }
+                    }
+                } finally {
+                    if (!keep) {
+                        @Suppress("DEPRECATION")
+                        node.recycle()
+                    }
                 }
             }
-            for (i in 0 until node.childCount) {
-                val child = node.getChild(i) ?: continue
-                queue.add(child to depth + 1)
+        } catch (t: Throwable) {
+            if (best != null && best !== root) {
+                @Suppress("DEPRECATION")
+                best.recycle()
+            }
+            throw t
+        } finally {
+            while (queue.isNotEmpty()) {
+                val (pending, _) = queue.removeFirst()
+                if (pending !== root && pending !== best) {
+                    @Suppress("DEPRECATION")
+                    pending.recycle()
+                }
             }
         }
-        return if (bestScore >= 24) best else null
+        if (bestScore >= 24) return best
+        if (best != null && best !== root) {
+            @Suppress("DEPRECATION")
+            best.recycle()
+        }
+        return null
     }
 
     private fun textLength(node: AccessibilityNodeInfo, budget: IntArray): Int {
         if (budget[0]-- <= 0) return 0
         if (!node.isVisibleToUser) return 0
         var sum = (node.text?.length ?: 0) + (node.contentDescription?.length ?: 0)
-        for (i in 0 until node.childCount) {
+        val count = node.childCount
+        for (i in 0 until count) {
             val child = node.getChild(i) ?: continue
-            sum += textLength(child, budget)
+            try {
+                sum += textLength(child, budget)
+            } finally {
+                @Suppress("DEPRECATION")
+                child.recycle()
+            }
         }
         return sum
     }
@@ -203,7 +269,7 @@ object ScreenTextExtractor {
         val out = ArrayList<String>(lines.size)
         for (raw in lines) {
             // OCR 常在行首带一个信号/图标残字（|、·、•、/），先剔掉再判定
-            val line = raw.trim().replace(Regex("\\s+"), " ").trim { it in "|·•/\\-=~_" }
+            val line = raw.trim().replace(multiSpacePattern, " ").trim { it in "|·•/\\-=~_" }
             if (line.isEmpty() || line.length > 200) continue
             if (line in noise) continue
             // 时间/日期判定用去空格、折半角的版本：OCR 会把「11月30 日 10:41」拆出空格，
@@ -217,8 +283,8 @@ object ScreenTextExtractor {
             if (monthDayPattern.matches(compact)) continue
             if (relativeDatePattern.matches(compact)) continue
             if (numberLikePattern.matches(compact)) continue
-            if (compact.matches(Regex("^\\d+$"))) continue
-            if (line.matches(Regex("^[+\\-*/=,.!?…、。！？，]+$"))) continue
+            if (digitsOnlyPattern.matches(compact)) continue
+            if (punctuationOnlyPattern.matches(line)) continue
             // 「乌昂王头像」这类是 ImageView 的 contentDescription，不是对话内容
             if (line.endsWith("头像")) continue
             // 界面上没有文字、只有图标的行：截屏 OCR 会把微信的「···」更多按钮认成 ●●●，

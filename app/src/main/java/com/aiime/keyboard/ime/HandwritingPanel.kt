@@ -1,7 +1,6 @@
 package com.aiime.keyboard.ime
 
 import android.content.Context
-import android.graphics.Typeface
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -188,23 +187,26 @@ class HandwritingPanel(
         host.toast(host.string(R.string.hw_recognizing))
         val bitmap = canvas.exportBitmap()
         scope.launch {
-            val result = runCatching {
+            val result = try {
                 if (vision != null) ZhipuVisionOcr.recognize(vision, bitmap)
                 else BaiduOcr.recognize(ak, sk, bitmap)
-            }
-            recognizing = false
-            result.onSuccess { text ->
-                if (text.isBlank()) {
-                    host.toast(host.string(R.string.hw_failed, "没识别出文字"))
-                    return@onSuccess
-                }
-                host.commit(text)
-                canvas.clear()
-                toggle(false)
-            }.onFailure { e ->
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
                 Diag.e("handwriting failed", e)
                 host.toast(host.string(R.string.hw_failed, e.message ?: "未知错误"))
+                return@launch
+            } finally {
+                recognizing = false
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
+            if (result.isBlank()) {
+                host.toast(host.string(R.string.hw_failed, "没识别出文字"))
+                return@launch
+            }
+            host.commit(result)
+            canvas.clear()
+            toggle(false)
         }
     }
 

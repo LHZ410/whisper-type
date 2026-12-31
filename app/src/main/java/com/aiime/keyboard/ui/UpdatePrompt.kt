@@ -15,11 +15,11 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 /**
  * 新版本提示：标题 + 更新说明 + 「立即更新 / 稍后再说」。
@@ -103,6 +103,11 @@ object UpdatePrompt {
         busy = true
 
         val id = Updater.startDownload(activity.applicationContext, info)
+        if (id < 0) {
+            busy = false
+            showError(activity, activity.getString(R.string.update_failed_body))
+            return
+        }
 
         val density = activity.resources.displayMetrics.density
         val pad = (20 * density).toInt()
@@ -137,11 +142,20 @@ object UpdatePrompt {
             addView(hint)
         }
 
-        val dialog = MaterialAlertDialogBuilder(activity)
-            .setTitle(R.string.update_downloading)
-            .setView(container)
-            .setNegativeButton(R.string.update_download_bg_btn) { _, _ -> }
-            .show()
+        if (activity.isFinishing || activity.isDestroyed) {
+            busy = false
+            return
+        }
+        val dialog = try {
+            MaterialAlertDialogBuilder(activity)
+                .setTitle(R.string.update_downloading)
+                .setView(container)
+                .setNegativeButton(R.string.update_download_bg_btn) { _, _ -> }
+                .show()
+        } catch (_: Exception) {
+            busy = false
+            return
+        }
 
         // 关掉弹窗只是不看进度了，下载照跑
         val job = SupervisorJob()
@@ -200,15 +214,20 @@ object UpdatePrompt {
      */
     fun installNow(activity: AppCompatActivity, apk: File) {
         if (activity.isFinishing || activity.isDestroyed) return
+        val hadPermission = Updater.canInstall(activity.applicationContext)
         if (!Updater.installApk(activity.applicationContext, apk)) {
-            MaterialAlertDialogBuilder(activity)
-                .setTitle(R.string.update_install_permission_title)
-                .setMessage(R.string.update_install_permission_body)
-                .setNegativeButton(R.string.dialog_cancel, null)
-                .setPositiveButton(R.string.update_install_permission_go) { _, _ ->
-                    Updater.openInstallPermission(activity)
-                }
-                .show()
+            if (!hadPermission) {
+                MaterialAlertDialogBuilder(activity)
+                    .setTitle(R.string.update_install_permission_title)
+                    .setMessage(R.string.update_install_permission_body)
+                    .setNegativeButton(R.string.dialog_cancel, null)
+                    .setPositiveButton(R.string.update_install_permission_go) { _, _ ->
+                        Updater.openInstallPermission(activity)
+                    }
+                    .show()
+            } else {
+                showError(activity, activity.getString(R.string.update_failed_body))
+            }
         }
     }
 
@@ -229,6 +248,7 @@ object UpdatePrompt {
      * ② 上次下完了但没装（如今天下、明天才点）—— 问一下再装，不硬弹。
      */
     fun resumePendingInstall(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         Updater.restorePending(activity)
         val apk = Updater.pendingApk ?: return
         if (!Updater.canInstall(activity)) return
@@ -252,9 +272,9 @@ object UpdatePrompt {
 
     fun readableSize(bytes: Long): String = when {
         bytes <= 0 -> "—"
-        bytes >= 1024L * 1024 * 1024 -> String.format("%.2f GB", bytes / 1024.0 / 1024 / 1024)
-        bytes >= 1024L * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024)
-        bytes >= 1024 -> String.format("%.0f KB", bytes / 1024.0)
+        bytes >= 1024L * 1024 * 1024 -> String.format(Locale.ROOT, "%.2f GB", bytes / 1024.0 / 1024 / 1024)
+        bytes >= 1024L * 1024 -> String.format(Locale.ROOT, "%.1f MB", bytes / 1024.0 / 1024)
+        bytes >= 1024 -> String.format(Locale.ROOT, "%.0f KB", bytes / 1024.0)
         else -> "$bytes B"
     }
 }

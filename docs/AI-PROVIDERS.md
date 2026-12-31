@@ -118,7 +118,7 @@
 3. **max_tokens 卡死**。建议 300~400。不设上限会被某些模型写小作文，账单和延迟双爆。
 4. **超时 + 降级**。8s 硬超时；失败自动切备用 provider（本项目多账号架构天然支持）。
 5. **不要每敲一个字就请求**。读屏消息变化做 debounce（≥600ms），同一会话内容哈希去重。
-6. **Key 安全**。现在是 SharedPreferences 明文（README 已列为待办），上架前必须改 EncryptedSharedPreferences 或走自建代理转发，别把厂商 Key 发给终端用户。
+6. **Key 安全**。已通过 `SecurePrefs` 使用 `EncryptedSharedPreferences`（AES256-SIV 键名 / AES256-GCM 值；个别 ROM Keystore 不可用时退回明文）；正式上架仍建议走自建代理转发，避免把厂商 Key 打进 APK 发给终端用户。
 7. **内容合规**。国内上线生成式 AI 功能，需按《生成式人工智能服务管理暂行办法》履行备案/登记，且必须调用已完成备案的模型（上表国内厂商均已备案）；应用商店上架会查资质。这是硬门槛，不是建议。
 
 ---
@@ -170,7 +170,7 @@
 | 位置 | 作用 |
 | --- | --- |
 | 设置页 →「当前模型」 | 弹单选列表，高亮 + 行尾 ✓，切换后立刻生效 |
-| 设置页 →「模型服务商」 | `VendorPickerActivity`，按「默认/国内/海外/聚合/自定义」分组列出 21 家 |
+| 设置页 →「模型服务商」 | `VendorPickerActivity`，按「默认/国内/海外/聚合/自定义」分组列出 22 个通道类型（含 AMD Token Factory） |
 | 首页 →「+ 添加模型服务商」 | 同上，跳目录页 |
 
 目录里点一个服务商：没配过 → 新建页预填 Base URL / 默认模型；配过 → 直接进编辑页。编辑页顶部只有一个「服务商」行，点开就是选择器（选择模式，选中回传类型）。
@@ -317,7 +317,7 @@ AI_BUILTIN_KEY=<你的智谱 Key>
 
 ### 9.9 仍然没解决的
 
-- Key 还是明文存 `SharedPreferences`，上架前要换 `EncryptedSharedPreferences`
+- Key 已通过 `SecurePrefs` 迁移到 `EncryptedSharedPreferences`（个别 ROM Keystore 不可用时退回明文）；正式上架仍建议配合代理转发
 - 没有失败自动换线路（只有「返回 null 就提示」）。要做得再稳，需要在 `AiClient` 外层加一次重试到备用账号
 - 余额接口只有 DeepSeek / OpenRouter 有，其他家显示本地调用次数
 

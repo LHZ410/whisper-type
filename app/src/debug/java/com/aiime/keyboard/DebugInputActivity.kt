@@ -72,10 +72,12 @@ class DebugInputActivity : AppCompatActivity() {
                     val oKey = intent.getStringExtra("asrKey")
                     val oModel = intent.getStringExtra("asrModel")
                     if (oBase != null || oKey != null || oModel != null) {
+                        val customBase = oBase != null && !oBase.equals(provider.baseUrl, ignoreCase = true)
                         provider = provider.copy(
                             name = "测试通道",
                             baseUrl = oBase ?: provider.baseUrl,
-                            apiKey = oKey ?: provider.apiKey,
+                            // 自定义 asrBase 时绝不复用真实 API Key，避免密钥被重定向到外部地址
+                            apiKey = oKey ?: if (customBase) "" else provider.apiKey,
                             asrModel = oModel ?: provider.asrModel
                         )
                     }
@@ -85,10 +87,12 @@ class DebugInputActivity : AppCompatActivity() {
                     )
                     val pcm = ByteArray(32000) // 1s 静音，16kHz mono 16bit
                     runCatching {
-                        // --es asrFile <绝对路径> 可直接用设备上的真实 WAV 验证识别链路
+                        // --es asrFile <绝对路径> 可直接用允许目录下的真实 WAV 验证识别链路
                         val f = intent.getStringExtra("asrFile")
                         val wav = if (f != null) {
-                            java.io.File(f).readBytes()
+                            val allowedFile = resolveAllowedAsrFile(f)
+                                ?: throw SecurityException("asrFile 仅允许位于 cacheDir / filesDir/debug / externalCacheDir 内")
+                            allowedFile.readBytes()
                         } else {
                             com.aiime.keyboard.ai.VoiceRecorder.toWav(pcm)
                         }
@@ -150,5 +154,18 @@ class DebugInputActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /** 仅允许读取 cacheDir、filesDir/debug、externalCacheDir 下的文件，防止调试入口读取私密文件。 */
+    private fun resolveAllowedAsrFile(path: String): java.io.File? {
+        val candidate = runCatching { java.io.File(path).canonicalFile }.getOrNull() ?: return null
+        if (!candidate.isFile) return null
+        val allowedRoots = listOfNotNull(
+            cacheDir,
+            java.io.File(filesDir, "debug"),
+            externalCacheDir
+        ).mapNotNull { runCatching { it.canonicalPath.trimEnd(java.io.File.separatorChar) + java.io.File.separator }.getOrNull() }
+        val targetPath = candidate.path
+        return candidate.takeIf { allowedRoots.any { root -> targetPath.startsWith(root) } }
     }
 }

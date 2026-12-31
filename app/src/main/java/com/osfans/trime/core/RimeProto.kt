@@ -12,8 +12,8 @@ class RimeProto private constructor() {
     class Candidate(val text: String, val comment: String, val label: String)
 
     class Context(
-        val composition: Composition,
-        val menu: Menu,
+        val composition: Composition?,
+        val menu: Menu?,
         val input: String,
         val caretPos: Int
     ) {
@@ -31,7 +31,7 @@ class RimeProto private constructor() {
             val pageNumber: Int,
             val isLastPage: Boolean,
             val highlightedIndex: Int,
-            val candidates: Array<Candidate>,
+            val candidates: Array<Candidate?>?,
             val selectKeys: String,
             val labels: Array<String>
         )

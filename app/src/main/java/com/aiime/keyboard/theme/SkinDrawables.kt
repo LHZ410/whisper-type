@@ -203,20 +203,43 @@ object SkinDrawables {
         GlassStyle.NONE -> body(if (accent) p.accent else p.keyBg, radiusDp)
     }
 
+    private var cachedPalette: SkinPalette? = null
+    private var cachedDensity: Float = -1f
+    private val stateCache = HashMap<String, Drawable.ConstantState>()
+
+    @Synchronized
+    private fun cached(p: SkinPalette, key: String, build: () -> Drawable): Drawable {
+        val density = SkinManager.density
+        if (cachedPalette != p || cachedDensity != density) {
+            stateCache.clear()
+            cachedPalette = p
+            cachedDensity = density
+        }
+        val existing = stateCache[key]
+        if (existing != null) return existing.newDrawable()
+        val created = build()
+        created.constantState?.let { stateCache[key] = it }
+        return created
+    }
+
     /** 普通键 */
-    fun key(p: SkinPalette): Drawable = ripple(p, anyKey(p, accent = false, radiusDp = 9f))
+    fun key(p: SkinPalette): Drawable =
+        cached(p, "key") { ripple(p, anyKey(p, accent = false, radiusDp = 9f)) }
 
     /** 主操作键（回车 / 发送），用强调色填充 */
-    fun keyAccent(p: SkinPalette): Drawable = ripple(p, anyKey(p, accent = true, radiusDp = 9f))
+    fun keyAccent(p: SkinPalette): Drawable =
+        cached(p, "keyAccent") { ripple(p, anyKey(p, accent = true, radiusDp = 9f)) }
 
     /** 设置页小样用的键块：不内缩、不带涟漪，只负责「看起来像」。 */
     fun keyFlat(p: SkinPalette, radiusDp: Float, accent: Boolean = false): Drawable =
         anyKey(p, accent, radiusDp)
 
     /** 键盘键位专用：带内缩留白，让整格都可点（见 [inset]）。 */
-    fun keyInset(p: SkinPalette): Drawable = inset(key(p))
+    fun keyInset(p: SkinPalette): Drawable =
+        cached(p, "keyInset") { inset(ripple(p, anyKey(p, accent = false, radiusDp = 9f))) }
 
-    fun keyAccentInset(p: SkinPalette): Drawable = inset(keyAccent(p))
+    fun keyAccentInset(p: SkinPalette): Drawable =
+        cached(p, "keyAccentInset") { inset(ripple(p, anyKey(p, accent = true, radiusDp = 9f))) }
 
     /**
      * 选中态的键帽：圆角跟普通键一样是 9dp，只把底色换成浅强调色。
@@ -224,76 +247,75 @@ object SkinDrawables {
      * 原来是按「胶囊」画的（999dp 圆角），放在中英切换键上就跟旁边的键不一样——
      * 别的键都是小圆角方块，只有它一个圆成椭圆，看着像另一套控件。
      */
-    fun keySoftInset(p: SkinPalette): Drawable = inset(
-        ripple(
-            p,
-            if (p.glass != GlassStyle.NONE) glassBody(p.accentSoft, 9f, p.stroke) else body(p.accentSoft, 9f)
+    fun keySoftInset(p: SkinPalette): Drawable = cached(p, "keySoftInset") {
+        inset(
+            ripple(
+                p,
+                if (p.glass != GlassStyle.NONE) glassBody(p.accentSoft, 9f, p.stroke) else body(p.accentSoft, 9f)
+            )
         )
-    )
+    }
 
-    fun pillAccentInset(p: SkinPalette): Drawable = inset(
-        ripple(
-            p,
-            if (p.glass != GlassStyle.NONE) glassBody(p.accentSoft, 999f, p.stroke) else body(p.accentSoft, 999f)
+    fun pillAccentInset(p: SkinPalette): Drawable = cached(p, "pillAccentInset") {
+        inset(
+            ripple(
+                p,
+                if (p.glass != GlassStyle.NONE) glassBody(p.accentSoft, 999f, p.stroke) else body(p.accentSoft, 999f)
+            )
         )
-    )
+    }
 
     /** 胶囊：选中态、小标签的背景 */
-    fun pillSoft(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) body(p.surfaceVariant, 999f, p.stroke) else body(p.surfaceVariant, 999f)
-    )
-
-    fun pillAccent(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) body(p.accentSoft, 999f, p.stroke) else body(p.accentSoft, 999f)
-    )
+    fun pillSoft(p: SkinPalette): Drawable = cached(p, "pillSoft") {
+        ripple(p, body(p.surfaceVariant, 999f, if (p.glass != GlassStyle.NONE) p.stroke else null))
+    }
 
     /** 回复卡片 */
-    fun chip(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 14f, p.stroke, 0.16f)
-        else body(p.surfaceVariant, 14f, p.stroke)
-    )
+    fun chip(p: SkinPalette): Drawable = cached(p, "chip") {
+        ripple(
+            p,
+            if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 14f, p.stroke, 0.16f)
+            else body(p.surfaceVariant, 14f, p.stroke)
+        )
+    }
 
     /** 可点击的卡片（带描边） */
-    fun cardClick(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 18f, p.stroke, 0.14f)
-        else body(p.surface, 18f, p.stroke)
-    )
+    fun cardClick(p: SkinPalette): Drawable = cached(p, "cardClick") {
+        ripple(
+            p,
+            if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 18f, p.stroke, 0.14f)
+            else body(p.surface, 18f, p.stroke)
+        )
+    }
 
     /** 输入框 / 手写板这类凹陷区域 */
-    fun field(p: SkinPalette): Drawable =
+    fun field(p: SkinPalette): Drawable = cached(p, "field") {
         if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 12f, p.stroke, 0.08f)
         else body(p.surfaceVariant, 12f, p.stroke)
+    }
 
-    fun card(p: SkinPalette): Drawable =
+    fun card(p: SkinPalette): Drawable = cached(p, "card") {
         if (p.glass != GlassStyle.NONE) glassBody(p.surfaceVariant, 18f, p.stroke, 0.12f)
         else body(p.surface, 18f, p.stroke)
+    }
 
     /** 手写按钮的选中态 */
-    fun hwActive(p: SkinPalette): Drawable =
-        if (p.glass != GlassStyle.NONE) body(p.accentSoft, 8f, p.stroke) else body(p.accentSoft, 8f)
+    fun hwActive(p: SkinPalette): Drawable = cached(p, "hwActive") {
+        body(p.accentSoft, 8f, if (p.glass != GlassStyle.NONE) p.stroke else null)
+    }
 
-    /** 行选中态（设置页的单选行） */
-    fun rowSelected(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) body(p.accentSoft, 14f, p.stroke) else body(p.accentSoft, 14f)
-    )
+    fun dot(p: SkinPalette): Drawable = cached(p, "dot") { body(p.success, 0f, oval = true) }
 
-    fun dot(p: SkinPalette): Drawable = body(p.success, 0f, oval = true)
+    fun dotOff(p: SkinPalette): Drawable = cached(p, "dotOff") { body(p.muted, 0f, oval = true) }
 
-    fun tag(p: SkinPalette): Drawable =
-        if (p.glass != GlassStyle.NONE) body(p.accentSoft, 6f, p.stroke) else body(p.accentSoft, 6f)
+    fun tag(p: SkinPalette): Drawable = cached(p, "tag") {
+        body(p.accentSoft, 6f, if (p.glass != GlassStyle.NONE) p.stroke else null)
+    }
 
     /** 引导气泡（含上方小三角）：「工具」入口一次性的提示，压在键位上要有边界感 */
-    fun hintBubble(p: SkinPalette): Drawable = body(p.accentSoft, 10f, p.stroke)
-
-    fun primaryButton(p: SkinPalette): Drawable = ripple(
-        p,
-        if (p.glass != GlassStyle.NONE) glassBody(p.accent, 16f, glassStroke(p, true), 0.3f) else body(p.accent, 14f)
-    )
+    fun hintBubble(p: SkinPalette): Drawable = cached(p, "hintBubble") {
+        body(p.accentSoft, 10f, p.stroke)
+    }
 
     // region 玻璃底板
 
@@ -423,8 +445,8 @@ object SkinDrawables {
             }
             canvas.drawRect(rect, paint)
 
-            shaders.forEach {
-                paint.shader = it
+            for (i in 0 until shaders.size) {
+                paint.shader = shaders[i]
                 canvas.drawRect(rect, paint)
             }
 

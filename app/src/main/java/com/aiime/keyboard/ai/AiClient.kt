@@ -1,17 +1,22 @@
 package com.aiime.keyboard.ai
 
-import com.aiime.keyboard.data.AccountInfo
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
+import com.aiime.keyboard.data.AccountInfo
 import com.aiime.keyboard.data.Provider
 import com.aiime.keyboard.data.ProviderType
 import com.aiime.keyboard.data.UsageStats
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.util.Locale
+import java.util.concurrent.CancellationException
 import javax.net.ssl.SSLException
 
 class AiException(message: String) : Exception(message)
@@ -24,13 +29,15 @@ object AiClient {
 
     private const val TIMEOUT_CONNECT = 12_000
     private const val TIMEOUT_READ = 60_000
+    private const val MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
     fun chat(
         provider: Provider,
         system: String,
         user: String,
         maxTokens: Int = 600,
-        temperature: Double = 0.75
+        temperature: Double = 0.75,
+        readTimeoutMs: Int = TIMEOUT_READ
     ): String {
         val body = JSONObject().apply {
             put("model", provider.model)
@@ -45,19 +52,24 @@ object AiClient {
                 extra.keys().forEach { k -> put(k, extra.get(k)) }
             }
         }
-        val raw = post(provider.baseUrl.trimEnd('/') + "/chat/completions", provider.apiKey, body.toString())
-        Diag.d(
-            "chat: model=${provider.model} thinking=${if (supportsNativeThinking(provider, provider.model)) "off" else "n/a"}" +
-                " bodyLen=${body.toString().length}"
+        val payload = body.toString()
+        val raw = post(
+            provider.baseUrl.trimEnd('/') + "/chat/completions",
+            provider.apiKey,
+            payload,
+            readTimeoutMs
         )
+        if (BuildConfig.DEBUG) {
+            Diag.d(
+                "chat: model=${provider.model} thinking=${if (supportsNativeThinking(provider, provider.model)) "off" else "n/a"}" +
+                    " bodyLen=${payload.length}"
+            )
+        }
         val json = runCatching { JSONObject(raw) }.getOrElse { throw AiException("返回内容不是 JSON") }
         val choices = json.optJSONArray("choices")
-            ?: throw AiException(json.optJSONObject("error")?.optString("message") ?: "返回格式异常")
+            ?: throw AiException(optText(json.optJSONObject("error"), "message").ifBlank { "返回格式异常" })
         if (choices.length() == 0) throw AiException("模型没有返回内容")
-        val content = choices.optJSONObject(0)
-            ?.optJSONObject("message")
-            ?.optString("content")
-            .orEmpty()
+        val content = optText(choices.optJSONObject(0)?.optJSONObject("message"), "content")
         if (content.isBlank()) throw AiException("模型返回为空")
         UsageStats.record(provider.id)
         return content
@@ -167,6 +179,8 @@ object AiClient {
         temperature: Double = 0.6,
         thinking: Boolean = false,
         imageModel: String = "",
+        readTimeoutMs: Int = TIMEOUT_READ,
+        isCancelled: () -> Boolean = { false },
         onDelta: (thinkingSoFar: String, contentSoFar: String) -> Unit
     ): String {
         // 带图片时改用视觉模型：同一个 Key/Base URL，只是模型 ID 不同
@@ -189,57 +203,68 @@ object AiClient {
             }
         }
         val url = provider.baseUrl.trimEnd('/') + "/chat/completions"
-        Diag.d(
-            "chat stream: model=$model thinking=$thinking native=$nativeThink " +
-                "inline=$inlineThink turns=${turns.size} images=${turns.sumOf { it.images.size }}"
-        )
-        val conn = try {
-            URL(url).openConnection() as HttpURLConnection
-        } catch (e: Exception) {
-            throw AiException("接口地址无效：$url")
+        if (BuildConfig.DEBUG) {
+            Diag.d(
+                "chat stream: model=$model thinking=$thinking native=$nativeThink " +
+                    "inline=$inlineThink turns=${turns.size} images=${turns.sumOf { it.images.size }}"
+            )
         }
-        try {
-            conn.requestMethod = "POST"
-            conn.connectTimeout = TIMEOUT_CONNECT
-            conn.readTimeout = TIMEOUT_READ
-            if (provider.apiKey.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer " + provider.apiKey)
+        val checkCancelled = {
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
+                throw CancellationException("请求已取消")
             }
-            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            conn.setRequestProperty("Accept", "text/event-stream")
-            conn.setRequestProperty("User-Agent", "AiIme/1.0 (Android)")
-            conn.doOutput = true
-            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        }
+        checkCancelled()
+        val conn = openHttpConnection(url)
+        var shouldDisconnect = true
+        try {
+            configureConnection(
+                conn = conn,
+                method = "POST",
+                apiKey = provider.apiKey,
+                accept = "text/event-stream",
+                readTimeoutMs = readTimeoutMs,
+                body = body.toString()
+            )
+            checkCancelled()
 
             val code = conn.responseCode
             if (code !in 200..299) {
-                val err = readAll(conn.errorStream)
+                val err = readAll(conn.errorStream, throwOnOverflow = false)
                 throw AiException(friendly(code, err, conn.getHeaderField("Retry-After")))
             }
 
             val decoder = StreamReader(inlineThink)
+            var reachedEof = false
             BufferedReader(conn.inputStream.reader(Charsets.UTF_8)).use { reader ->
                 while (true) {
-                    val line = reader.readLine() ?: break
+                    checkCancelled()
+                    val line = reader.readLine()
+                    if (line == null) {
+                        reachedEof = true
+                        break
+                    }
                     when (decoder.feed(line)) {
                         SseStep.DONE -> break
-                        SseStep.DELTA -> onDelta(decoder.thinking(), decoder.content())
+                        SseStep.DELTA -> {
+                            val (thinkingText, contentText) = decoder.snapshot()
+                            onDelta(thinkingText, contentText)
+                        }
                         SseStep.SKIP -> Unit
                     }
                 }
             }
+            if (reachedEof) shouldDisconnect = false
             val answer = decoder.answer()
             if (answer.isBlank()) throw AiException("模型返回为空")
             UsageStats.record(provider.id)
             return answer
-        } catch (e: AiException) {
+        } catch (e: CancellationException) {
             throw e
-        } catch (e: SocketTimeoutException) {
-            throw AiException("请求超时，请检查网络或接口地址")
         } catch (e: Exception) {
-            throw AiException(e.message ?: "网络请求失败")
+            throw mapNetworkError(e)
         } finally {
-            conn.disconnect()
+            if (shouldDisconnect) conn.disconnect()
         }
     }
 
@@ -252,10 +277,12 @@ object AiClient {
         temperature: Double = 0.6,
         thinking: Boolean = false,
         imageModel: String = "",
+        readTimeoutMs: Int = TIMEOUT_READ,
+        isCancelled: () -> Boolean = { false },
         onDelta: (thinkingSoFar: String, contentSoFar: String) -> Unit
     ): String = streamChat(
         provider, system, listOf(AiTurn("user", user)),
-        maxTokens, temperature, thinking, imageModel, onDelta
+        maxTokens, temperature, thinking, imageModel, readTimeoutMs, isCancelled, onDelta
     )
 
     /**
@@ -264,12 +291,12 @@ object AiClient {
      */
     fun visionModel(provider: Provider, configured: String = ""): String {
         if (configured.isNotBlank()) return configured.trim()
-        val model = provider.model.lowercase()
+        val model = provider.model.lowercase(Locale.ROOT)
         if (listOf("vl", "vision", "4v", "4o", "gemini", "step-1v", "deepseek-v4.1", "mimo", "minicpm-v", "gemma-4")
                 .any { model.contains(it) }) {
             return provider.model
         }
-        val host = provider.baseUrl.lowercase()
+        val host = provider.baseUrl.lowercase(Locale.ROOT)
         return when {
             isAmd(provider) -> "DeepSeek-V4.1-Flash"
             host.contains("bigmodel") -> "glm-4v-flash"
@@ -313,7 +340,7 @@ object AiClient {
         }
         val paths = when {
             provider.type.balancePath != null -> listOf(provider.type.balancePath)
-            provider.type == com.aiime.keyboard.data.ProviderType.CUSTOM -> listOf("/me")
+            provider.type == ProviderType.CUSTOM -> listOf("/me")
             else -> emptyList()
         }
         var lastError: String? = null
@@ -337,7 +364,7 @@ object AiClient {
     internal fun parseAccount(provider: Provider, body: String): AccountInfo? {
         val json = runCatching { JSONObject(body) }.getOrNull() ?: return null
         val user = listOf("username", "name", "email", "nickname", "display_name", "displayName")
-            .firstNotNullOfOrNull { key -> json.optString(key).takeIf { it.isNotBlank() } }
+            .firstNotNullOfOrNull { key -> optText(json, key).takeIf { it.isNotBlank() } }
 
         val balance = parseBalance(json)
         if (user == null && balance == null) return null
@@ -373,19 +400,18 @@ object AiClient {
         }
         // DeepSeek: { is_available, balance_infos: [{ currency, total_balance }] }
         json.optJSONArray("balance_infos")?.let { arr ->
-            if (arr.length() > 0) {
-                val info = arr.optJSONObject(0) ?: return null
-                val currency = info.optString("currency", "CNY")
-                val value = info.optString("total_balance").ifBlank {
-                    info.optString("topped_up_balance")
+            val info = if (arr.length() > 0) arr.optJSONObject(0) else null
+            if (info != null) {
+                val currency = optText(info, "currency", "CNY").ifBlank { "CNY" }
+                val value = optText(info, "total_balance").ifBlank {
+                    optText(info, "topped_up_balance")
                 }
                 if (value.isNotBlank()) return formatMoney(currency, value)
             }
         }
         for (key in listOf("balance", "total_balance", "credits", "points", "quota", "remain", "remain_point")) {
             if (json.has(key) && !json.isNull(key)) {
-                val value = json.opt(key).toString()
-                return if (json.opt(key) is Number) value else value
+                return json.opt(key)?.toString()
             }
         }
         return null
@@ -393,79 +419,128 @@ object AiClient {
 
     private fun formatPoints(value: Double): String =
         if (value == value.toLong().toDouble()) value.toLong().toString()
-        else String.format("%.4f", value).trimEnd('0').trimEnd('.')
+        else String.format(Locale.ROOT, "%.4f", value).trimEnd('0').trimEnd('.')
 
     private fun formatMoney(currency: String, value: String): String {
-        val symbol = when (currency.uppercase()) {
+        val symbol = when (currency.uppercase(Locale.ROOT)) {
             "CNY", "RMB" -> "¥"
             "USD" -> "$"
             else -> "$currency "
         }
         val number = value.toDoubleOrNull()
-        return if (number != null) symbol + String.format("%.2f", number) else symbol + value
+        return if (number != null) symbol + String.format(Locale.ROOT, "%.2f", number) else symbol + value
     }
 
-    private fun post(url: String, apiKey: String, body: String): String =
-        request(url, apiKey, "POST", body)
+    private fun post(url: String, apiKey: String, body: String, readTimeoutMs: Int = TIMEOUT_READ): String =
+        request(url, apiKey, "POST", body, readTimeoutMs)
 
-    private fun get(url: String, apiKey: String): String =
-        request(url, apiKey, "GET", null)
+    private fun get(url: String, apiKey: String, readTimeoutMs: Int = TIMEOUT_READ): String =
+        request(url, apiKey, "GET", null, readTimeoutMs)
 
-    private fun request(url: String, apiKey: String, method: String, body: String?): String {
-        Diag.d("$method $url")
-        val conn: HttpURLConnection
-        try {
-            conn = URL(url).openConnection() as HttpURLConnection
+    private fun openHttpConnection(url: String): HttpURLConnection {
+        val parsed = try {
+            URL(url)
         } catch (e: Exception) {
             throw AiException("接口地址无效：$url")
         }
-        try {
-            conn.requestMethod = method
-            conn.connectTimeout = TIMEOUT_CONNECT
-            conn.readTimeout = TIMEOUT_READ
-            if (apiKey.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $apiKey")
-            conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("User-Agent", "AiIme/1.0 (Android)")
-            if (body != null) {
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            }
-            val code = conn.responseCode
-            val text = readAll(if (code in 200..299) conn.inputStream else conn.errorStream)
-            if (code !in 200..299) {
-                Diag.d("HTTP $code ${text.take(300)}")
-                throw AiException(friendly(code, text, conn.getHeaderField("Retry-After")))
-            }
-            Diag.d("HTTP $code ${text.length} chars")
-            return text
-        } catch (e: AiException) {
-            throw e
-        } catch (e: SocketTimeoutException) {
-            throw AiException("请求超时，请检查网络或接口地址")
-        } catch (e: UnknownHostException) {
-            throw AiException("域名解析失败，请检查网络")
-        } catch (e: SSLException) {
-            throw AiException("HTTPS 连接失败：${e.message ?: "证书错误"}")
+        val scheme = parsed.protocol.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            throw AiException("接口地址必须使用 http 或 https：$url")
+        }
+        return try {
+            parsed.openConnection() as HttpURLConnection
         } catch (e: Exception) {
-            throw AiException(e.message ?: "网络请求失败")
-        } finally {
-            conn.disconnect()
+            throw AiException("接口地址无效：$url")
         }
     }
 
-    private fun readAll(stream: java.io.InputStream?): String {
+    private fun configureConnection(
+        conn: HttpURLConnection,
+        method: String,
+        apiKey: String,
+        accept: String,
+        readTimeoutMs: Int,
+        body: String?
+    ) {
+        conn.requestMethod = method
+        conn.connectTimeout = TIMEOUT_CONNECT
+        conn.readTimeout = readTimeoutMs
+        if (apiKey.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $apiKey")
+        conn.setRequestProperty("Accept", accept)
+        conn.setRequestProperty("User-Agent", "AiIme/1.0 (Android)")
+        if (body != null) {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+    }
+
+    private fun mapNetworkError(e: Exception): AiException = when (e) {
+        is AiException -> e
+        is SocketTimeoutException -> AiException("请求超时，请检查网络或接口地址")
+        is UnknownHostException -> AiException("域名解析失败，请检查网络")
+        is SSLException -> AiException("HTTPS 连接失败：${e.message ?: "证书错误"}")
+        else -> AiException(e.message ?: "网络请求失败")
+    }
+
+    private fun request(
+        url: String,
+        apiKey: String,
+        method: String,
+        body: String?,
+        readTimeoutMs: Int
+    ): String {
+        if (BuildConfig.DEBUG) Diag.d("$method $url")
+        val conn = openHttpConnection(url)
+        var shouldDisconnect = true
+        try {
+            configureConnection(conn, method, apiKey, "application/json", readTimeoutMs, body)
+            val code = conn.responseCode
+            val ok = code in 200..299
+            val text = readAll(if (ok) conn.inputStream else conn.errorStream, throwOnOverflow = ok)
+            if (!ok) {
+                if (BuildConfig.DEBUG) Diag.d("HTTP $code ${text.take(300)}")
+                throw AiException(friendly(code, text, conn.getHeaderField("Retry-After")))
+            }
+            shouldDisconnect = false
+            if (BuildConfig.DEBUG) Diag.d("HTTP $code ${text.length} chars")
+            return text
+        } catch (e: Exception) {
+            throw mapNetworkError(e)
+        } finally {
+            if (shouldDisconnect) conn.disconnect()
+        }
+    }
+
+    private fun readAll(stream: InputStream?, throwOnOverflow: Boolean = true): String {
         if (stream == null) return ""
-        return BufferedReader(stream.reader(Charsets.UTF_8)).use { it.readText() }
+        return stream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > MAX_RESPONSE_BYTES) {
+                    if (throwOnOverflow) throw AiException("响应内容过大")
+                    val remaining = MAX_RESPONSE_BYTES - (total - n)
+                    if (remaining > 0) out.write(buf, 0, remaining)
+                    break
+                }
+                out.write(buf, 0, n)
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
     }
 
     internal fun friendly(code: Int, body: String, retryAfter: String? = null): String {
         val detail = runCatching {
             val root = JSONObject(body)
-            root.optJSONObject("error")?.optString("message").orEmpty()
-                .ifBlank { root.optJSONObject("detail")?.optString("message").orEmpty() }
-                .ifBlank { root.optString("message") }
-                .ifBlank { root.optString("detail") }
+            optText(root.optJSONObject("error"), "message")
+                .ifBlank { optText(root.optJSONObject("detail"), "message") }
+                .ifBlank { optText(root, "message") }
+                .ifBlank { optText(root, "detail") }
         }.getOrDefault("")
         val suffix = if (detail.isBlank()) "" else "：$detail"
         val retry = retryAfter?.trim()?.takeIf { it.isNotBlank() }?.let {

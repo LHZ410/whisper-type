@@ -56,68 +56,90 @@ object AsrClient {
             throw AiException("没有配置 API Key")
         }
 
+        val url = provider.baseUrl.trimEnd('/') + ENDPOINT
+        val parsedUrl = try {
+            URL(url)
+        } catch (e: Exception) {
+            throw AiException("接口地址无效：$url")
+        }
+        val scheme = parsedUrl.protocol.lowercase(java.util.Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            throw AiException("接口地址必须使用 http 或 https：$url")
+        }
+
         val model = modelOf(provider)
         val zhipu = isZhipu(provider)
         val boundary = "----aiime" + System.currentTimeMillis()
-        val body = ByteArrayOutputStream(wav.size + 512).apply {
-            write(("--" + boundary + "\r\n").toByteArray())
-            write(("Content-Disposition: form-data; name=\"model\"\r\n\r\n").toByteArray())
-            write(model.toByteArray())
-            write("\r\n".toByteArray())
+        val preamble = ByteArrayOutputStream(512).apply {
+            write(("--$boundary\r\n").toByteArray(Charsets.UTF_8))
+            write("Content-Disposition: form-data; name=\"model\"\r\n\r\n".toByteArray(Charsets.UTF_8))
+            write(model.toByteArray(Charsets.UTF_8))
+            write("\r\n".toByteArray(Charsets.UTF_8))
 
             if (zhipu) {
-                write(("--" + boundary + "\r\n").toByteArray())
-                write(("Content-Disposition: form-data; name=\"stream\"\r\n\r\n").toByteArray())
-                write("false".toByteArray())
-                write("\r\n".toByteArray())
+                write(("--$boundary\r\n").toByteArray(Charsets.UTF_8))
+                write("Content-Disposition: form-data; name=\"stream\"\r\n\r\n".toByteArray(Charsets.UTF_8))
+                write("false".toByteArray(Charsets.UTF_8))
+                write("\r\n".toByteArray(Charsets.UTF_8))
             }
 
             if (zhipu && hotwords.isNotEmpty()) {
                 val arr = org.json.JSONArray().apply { hotwords.take(100).forEach { put(it) } }
-                write(("--" + boundary + "\r\n").toByteArray())
-                write(("Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n").toByteArray())
-                write(arr.toString().toByteArray())
-                write("\r\n".toByteArray())
+                write(("--$boundary\r\n").toByteArray(Charsets.UTF_8))
+                write("Content-Disposition: form-data; name=\"hotwords\"\r\n\r\n".toByteArray(Charsets.UTF_8))
+                write(arr.toString().toByteArray(Charsets.UTF_8))
+                write("\r\n".toByteArray(Charsets.UTF_8))
             }
 
             // 语言/方言：OpenAI 兼容服务的标准字段，auto 时不发，避免不支持的实现报错
             if (language.isNotBlank() && !language.equals("auto", ignoreCase = true)) {
-                write(("--" + boundary + "\r\n").toByteArray())
-                write(("Content-Disposition: form-data; name=\"language\"\r\n\r\n").toByteArray())
-                write(language.toByteArray())
-                write("\r\n".toByteArray())
+                write(("--$boundary\r\n").toByteArray(Charsets.UTF_8))
+                write("Content-Disposition: form-data; name=\"language\"\r\n\r\n".toByteArray(Charsets.UTF_8))
+                write(language.toByteArray(Charsets.UTF_8))
+                write("\r\n".toByteArray(Charsets.UTF_8))
             }
 
-            write(("--" + boundary + "\r\n").toByteArray())
+            write(("--$boundary\r\n").toByteArray(Charsets.UTF_8))
             write(
-                ("Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n")
-                    .toByteArray()
+                "Content-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\n"
+                    .toByteArray(Charsets.UTF_8)
             )
-            write("Content-Type: audio/wav\r\n\r\n".toByteArray())
-            write(wav)
-            write("\r\n".toByteArray())
-
-            write(("--" + boundary + "--\r\n").toByteArray())
+            write("Content-Type: audio/wav\r\n\r\n".toByteArray(Charsets.UTF_8))
         }.toByteArray()
+        val epilogue = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+        val totalLen = preamble.size.toLong() + wav.size.toLong() + epilogue.size.toLong()
 
-        val url = provider.baseUrl.trimEnd('/') + ENDPOINT
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        val conn = try {
+            parsedUrl.openConnection() as HttpURLConnection
+        } catch (e: Exception) {
+            throw AiException("接口地址无效：$url")
+        }
+        conn.apply {
             requestMethod = "POST"
             connectTimeout = TIMEOUT_CONNECT
             readTimeout = TIMEOUT_READ
             doOutput = true
-            setRequestProperty("Authorization", "Bearer " + provider.apiKey)
-            setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary)
+            setFixedLengthStreamingMode(totalLen)
+            if (provider.apiKey.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer ${provider.apiKey}")
+            }
+            setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             setRequestProperty("Accept", "application/json")
         }
 
         val raw = try {
-            conn.outputStream.use { it.write(body) }
+            conn.outputStream.use { out ->
+                out.write(preamble)
+                out.write(wav)
+                out.write(epilogue)
+            }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.bufferedReader()?.use(BufferedReader::readText).orEmpty()
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use(BufferedReader::readText).orEmpty()
             if (code !in 200..299) {
-                Diag.d("asr http " + code + ": " + text.take(300))
+                if (com.aiime.keyboard.BuildConfig.DEBUG) {
+                    Diag.d("asr http $code: ${text.take(300)}")
+                }
                 // 智谱是 {"error":{"code":1113,"message":".."}}，硅基流动是顶层 {"code":..,"message":".."}
                 val root = runCatching { JSONObject(text) }.getOrNull()
                 val err = root?.optJSONObject("error")
@@ -125,7 +147,7 @@ object AsrClient {
                 // 必须自己转，否则余额不足会被当成限流，提示完全对不上
                 val codeNum = err?.opt("code").asIntOrNull()
                     ?: root?.opt("code").asIntOrNull() ?: 0
-                val msg = (err?.optString("message").orEmpty().ifBlank { root?.optString("message").orEmpty() })
+                val msg = optText(err, "message").ifBlank { optText(root, "message") }
                 val vendor = provider.name.ifBlank { provider.type.label }
                 val friendly = when {
                     // 智谱余额不足实测是 HTTP 429 + code=1113，必须在限流分支之前命中。
@@ -141,7 +163,7 @@ object AsrClient {
                     code == 429 -> "请求太频繁，请稍后重试"
                     code == 404 -> "该服务商不支持语音识别，请换一家（推荐硅基流动）"
                     code == 400 && msg.isBlank() -> "语音格式被拒绝，请检查语音模型名"
-                    else -> msg.takeIf { it.isNotBlank() } ?: ("语音识别失败（HTTP " + code + "）")
+                    else -> msg.takeIf { it.isNotBlank() } ?: "语音识别失败（HTTP $code）"
                 }
                 throw AiException(friendly)
             }
@@ -158,11 +180,13 @@ object AsrClient {
 
         val json = runCatching { JSONObject(raw) }
             .getOrElse { throw AiException("返回内容不是 JSON") }
-        val text = json.optString("text").trim()
+        val text = optText(json, "text").trim()
         // 静音段返回空串是正常结果（服务端 200 + text:""），不是错误：
         // 用户说完话停顿那几秒都会产生这种包，当错误提示会一直弹「识别失败」。
         if (text.isBlank()) {
-            Diag.d("asr empty: " + raw.take(200))
+            if (com.aiime.keyboard.BuildConfig.DEBUG) {
+                Diag.d("asr empty: ${raw.take(200)}")
+            }
             return ""
         }
         return text

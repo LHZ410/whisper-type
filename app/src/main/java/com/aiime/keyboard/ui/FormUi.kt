@@ -189,6 +189,7 @@ object FormUi {
         activity: AppCompatActivity,
         title: String,
         value: String,
+        secret: Boolean = false,
         onChange: (String) -> Unit
     ): View {
         val row = LinearLayout(activity).apply {
@@ -205,6 +206,10 @@ object FormUi {
             val input = android.widget.EditText(activity).apply {
                 setText(value)
                 setSingleLine()
+                if (secret) {
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
                 setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10))
                 hint = "粘贴后点确定"
             }

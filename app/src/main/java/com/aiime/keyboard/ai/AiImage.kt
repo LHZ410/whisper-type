@@ -32,16 +32,33 @@ object AiImage {
 
     private const val MAX_EDGE = 1280
     private const val MAX_BYTES = 700_000
+    private const val MAX_INPUT_BYTES = 20 * 1024 * 1024
 
     fun takePending(): String? = pending.also { pending = null }
 
     fun encode(context: Context, uri: Uri): String {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        val bytes = context.contentResolver.openInputStream(uri)?.use { readLimited(it, MAX_INPUT_BYTES) }
             ?: throw AiException("无法读取这张图片")
         val bitmap = decode(context, uri, bytes)
         val jpeg = compress(bitmap)
         bitmap.recycle()
         return "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP)
+    }
+
+    private fun readLimited(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw AiException("图片过大，请选择 20MB 以内的图片")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun decode(context: Context, uri: Uri, bytes: ByteArray): Bitmap {

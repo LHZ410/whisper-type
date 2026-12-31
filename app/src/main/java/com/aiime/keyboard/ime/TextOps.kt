@@ -66,13 +66,13 @@ class TextOps(private val host: Host) {
             host.toast(host.string(R.string.tools_no_selection))
             return
         }
-        clipboard().setPrimaryClip(ClipData.newPlainText("aiime", sel))
+        clipboard()?.setPrimaryClip(ClipData.newPlainText("aiime", sel))
         host.toast(host.string(R.string.tools_copied))
     }
 
     fun paste() {
         val ic = host.connection() ?: return
-        val clip = clipboard().primaryClip
+        val clip = clipboard()?.primaryClip
         val text = if (clip == null || clip.itemCount == 0) null else {
             clip.getItemAt(0).coerceToText(host.context())?.toString()
         }
@@ -103,8 +103,8 @@ class TextOps(private val host: Host) {
         }.getOrDefault(false)
     }
 
-    private fun clipboard(): ClipboardManager =
-        host.context().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    private fun clipboard(): ClipboardManager? =
+        host.context().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 }
 
 /**

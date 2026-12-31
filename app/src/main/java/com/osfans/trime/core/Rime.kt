@@ -73,5 +73,5 @@ object Rime {
 
     external fun changeRimeCandidatePage(backward: Boolean): Boolean
 
-    external fun getRimeCandidates(startIndex: Int, limit: Int): Array<CandidateItem>
+    external fun getRimeCandidates(startIndex: Int, limit: Int): Array<CandidateItem?>?
 }

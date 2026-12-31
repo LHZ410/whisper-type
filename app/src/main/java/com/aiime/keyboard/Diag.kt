@@ -22,14 +22,22 @@ object Diag {
 
     private const val TAG = "AiIme"
 
+    private val fileLock = Any()
+
+    @Volatile
     private var dir: File? = null
-    private val stamp = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    private val stamp = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    }
 
     /** 由服务启动时调用一次；不调用就只走 logcat。 */
     fun init(filesDir: File) {
         dir = filesDir
         // 每次进程启动重开一份，避免日志无限增长
-        runCatching { File(filesDir, "diag.log").writeText("") }
+        synchronized(fileLock) {
+            runCatching { File(filesDir, "diag.log").writeText("") }
+        }
     }
 
     fun d(message: String) {
@@ -46,8 +54,11 @@ object Diag {
 
     private fun toFile(message: String) {
         val f = dir ?: return
-        runCatching {
-            File(f, "diag.log").appendText("${stamp.format(Date())} $message\n")
+        val ts = stamp.get()?.format(Date()).orEmpty()
+        synchronized(fileLock) {
+            runCatching {
+                File(f, "diag.log").appendText("$ts $message\n")
+            }
         }
     }
 }

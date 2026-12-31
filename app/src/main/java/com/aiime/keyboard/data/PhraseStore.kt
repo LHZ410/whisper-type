@@ -35,7 +35,13 @@ object PhraseStore {
      * 解析结果缓存：match() 每次按键都会调，原来每次都把整段 JSON 重新解析一遍。
      * 只有 save() 会改内容，在那里一起失效就行。
      */
+    @Volatile
     private var cache: List<Phrase>? = null
+
+    /** 外部直接改写 Prefs.phrasesRaw（如备份恢复）后调用，使内存缓存失效。 */
+    fun invalidate() {
+        cache = null
+    }
 
     fun all(): List<Phrase> {
         cache?.let { return it }

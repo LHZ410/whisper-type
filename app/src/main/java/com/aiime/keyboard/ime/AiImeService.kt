@@ -1,33 +1,24 @@
 package com.aiime.keyboard.ime
 
-import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.inputmethodservice.InputMethodService
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.provider.Settings
 import android.text.InputType
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -36,34 +27,23 @@ import androidx.core.graphics.ColorUtils
 import com.aiime.keyboard.R
 import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
-import com.aiime.keyboard.EXTRA_OPEN_UPDATE
 import com.aiime.keyboard.EXTRA_SETTINGS_SCROLL_TO
 import com.aiime.keyboard.ImagePickActivity
-import com.aiime.keyboard.MainActivity
 import com.aiime.keyboard.Perf
-import com.aiime.keyboard.SETTINGS_ANCHOR_AI
 import com.aiime.keyboard.SETTINGS_ANCHOR_CONTEXT
 import com.aiime.keyboard.SETTINGS_ANCHOR_HW
 import com.aiime.keyboard.SETTINGS_ANCHOR_MODEL
-import com.aiime.keyboard.SETTINGS_ANCHOR_VOICE
 import com.aiime.keyboard.SettingsActivity
-import com.aiime.keyboard.ai.AccountCache
 import com.aiime.keyboard.ai.AiClient
-import com.aiime.keyboard.ai.AiException
 import com.aiime.keyboard.ai.AiImage
-import com.aiime.keyboard.ai.AiMemory
-import com.aiime.keyboard.ai.AiTurn
+import com.aiime.keyboard.ai.OfflineAsr
 import com.aiime.keyboard.ai.PredictEngine
 import com.aiime.keyboard.ai.ReplyEngine
-import com.aiime.keyboard.ai.ZhipuVisionOcr
 import com.aiime.keyboard.context.ScreenContext
 import com.aiime.keyboard.context.ScreenContextStore
 import com.aiime.keyboard.context.ScreenReaderService
 import com.aiime.keyboard.data.CandidateMemory
 import com.aiime.keyboard.data.ClipHistory
-import com.aiime.keyboard.data.ClipItem
-import com.aiime.keyboard.data.Phrase
-import com.aiime.keyboard.data.PhraseStore
 import com.aiime.keyboard.data.Provider
 import com.aiime.keyboard.data.ProviderType
 import com.aiime.keyboard.data.Prefs
@@ -76,17 +56,17 @@ import com.aiime.keyboard.ui.ChipPool
 import com.aiime.keyboard.ui.ChipSpec
 import com.aiime.keyboard.theme.SkinManager
 import com.aiime.keyboard.theme.SkinPalette
-import com.aiime.keyboard.rime.PinyinGuess
 import com.aiime.keyboard.rime.RimeEngine
 import com.aiime.keyboard.ui.CjkFont
-import com.aiime.keyboard.ui.LangKeyView
-import com.aiime.keyboard.ui.SwapHost
 import com.aiime.keyboard.ui.KeyFeedback
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -160,9 +140,6 @@ class AiImeService : InputMethodService() {
             handler.postDelayed(this, MODEL_FRAME_MS)
         }
     }
-
-    /** 键盘内更新检查：12 小时最多发一次请求，与主界面共用同一条时间戳 */
-    private var updateChecking = false
 
     private var page: Page = Page.LETTERS
     /**
@@ -311,9 +288,6 @@ class AiImeService : InputMethodService() {
      * 单手盲打时字母轮廓依然清晰。数字页、符号页一起跟着走，翻页时字重才不会忽大忽小。
      */
 
-    /** 按下时键位缩到多小：足够明显，又不至于让键面上的字跟着糊掉 */
-    private val PRESS_SCALE = 0.94f
-
     /** 当前皮肤取色表：每次都按「皮肤 + 明暗模式」实时解析，换肤后立即生效。 */
     private val pal get() = SkinManager.palette()
 
@@ -348,8 +322,9 @@ class AiImeService : InputMethodService() {
         // 按键音采样先解码好：服务一起就把 SoundPool 预热掉，
         // 别等第一次按键才 load——那一次会因为解码没完成而没声音
         KeyFeedback.warmUp(this)
-        // 联想索引 2MB，读 assets 放到后台，避免阻塞输入法服务启动
+        // 联想索引 2MB 和 12MB 扩展区字体都在 IME 真正启动时后台预热，不拖慢广播接收器冷启动
         scope.launch(Dispatchers.IO) { PredictEngine.load(this@AiImeService) }
+        scope.launch(Dispatchers.IO) { runCatching { CjkFont.get(this@AiImeService) } }
     }
 
     /**
@@ -360,8 +335,10 @@ class AiImeService : InputMethodService() {
      */
     private fun transparentImeWindow() {
         val w = runCatching { window?.window }.getOrNull()
-        val decorColor = ((w?.decorView?.background) as? android.graphics.drawable.ColorDrawable)?.color
-        Diag.d("transparentImeWindow w=${w != null} fmt=${w?.attributes?.format} decorColor=${decorColor?.let { Integer.toHexString(it) }}")
+        if (BuildConfig.DEBUG) {
+            val decorColor = ((w?.decorView?.background) as? android.graphics.drawable.ColorDrawable)?.color
+            Diag.d("transparentImeWindow w=${w != null} fmt=${w?.attributes?.format} decorColor=${decorColor?.let { Integer.toHexString(it) }}")
+        }
         runCatching {
             w?.apply {
                 setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -436,13 +413,12 @@ class AiImeService : InputMethodService() {
         // 顶部更新条：默认隐藏，只有真检测到新版本才出现
         b.updateBar.setOnClickListener { openUpdatePage() }
         b.btnUpdateGo.setOnClickListener { openUpdatePage() }
-        b.root.post { maybeCheckUpdate(b) }
+        b.root.post { maybeCheckUpdate() }
         // 气泡要等 btnTools 量完宽高才摆得准，所以放到下一帧
         b.root.post { showToolsHintOnce(b) }
         setupCandidateBar(b)
         hw.setup(b.kbColumn, b.keyboardPane)
         setupAskPanel(b)
-        renderKeyboard()
         updateMode()
         showPlaceholder(rail.placeholderHint(), rail.hintAction())
         RimeEngine.prepareAsync(this) { ok ->
@@ -571,7 +547,6 @@ class AiImeService : InputMethodService() {
             }
         }
         semiSlotActive = false
-        renderKeyboard()
         updateMode()
         updateContextBar()
         // 键盘刚弹出时无障碍事件多半已经发完了（切聊天页、点输入框都在键盘可见之前），
@@ -600,7 +575,7 @@ class AiImeService : InputMethodService() {
         updateAccountBar()
         handler.removeCallbacks(modelTick)
         handler.postDelayed(modelTick, MODEL_FRAME_MS)
-        binding?.let { maybeCheckUpdate(it) }
+        maybeCheckUpdate()
         refreshAccountQuietly()
         notifyAccessEnabled()
         // 从相册选图回来时输入视图可能被重建，等它稳下来把提问面板恢复回去
@@ -619,8 +594,8 @@ class AiImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         isVisible = false
-        secureInput = false
-        ClipHistory.paused = false
+        // 不在这里复位 secureInput / ClipHistory.paused：后台切走期间仍可能触发读屏/剪贴板回调，
+        // 只有下次 onStartInputView 进入非敏感输入框时才解除保护。
         markOverlay(false)
         ScreenContextStore.keyboardTopY = 0
         ScreenContextStore.draftHint = ""
@@ -628,8 +603,14 @@ class AiImeService : InputMethodService() {
         // 否则下次进来会看到上一条消息末尾词的下文联想
         predictList = emptyList()
         learner.reset()
+        smart.clear()
+        clearHintPending = false
         ScreenContextStore.listener = null
         ScreenContextStore.statusListener = null
+        kb.cancelPending()
+        cards.cancelPending()
+        editTools.cancelPending()
+        voice.cancelPending()
         handler.removeCallbacksAndMessages(null)
         pendingKeys.setLength(0)
         RimeEngine.clearComposition()
@@ -641,8 +622,24 @@ class AiImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && !voice.isActive) {
+            OfflineAsr.release()
+        }
+    }
+
     override fun onDestroy() {
+        ClipHistory.detach()
+        smart.clear()
+        kb.cancelPending()
+        cards.cancelPending()
+        editTools.cancelPending()
+        voice.cancelPending()
+        askStream.cancel()
+        val voiceActive = voice.isActive
         voice.destroy()
+        if (!voiceActive) OfflineAsr.release()
         runCatching { deletePulse?.cancel() }
         deletePulse = null
         scope.cancel()
@@ -746,7 +743,6 @@ class AiImeService : InputMethodService() {
         override fun onKey(action: KeyAction) = this@AiImeService.onKey(action)
         override fun clearAllText() = this@AiImeService.clearAllText()
         override fun moveCursor(steps: Int) = this@AiImeService.moveCursor(steps)
-        override fun refreshCandidates() = this@AiImeService.refreshCandidates()
         override fun showSchemaPanel() = this@AiImeService.showSchemaPanel()
         override fun lockShift() {
             shift = true
@@ -807,7 +803,7 @@ class AiImeService : InputMethodService() {
         }
 
         /** 参与横滑的分类顺序（表情不在里面，它是单独一页） */
-        private fun groupsForSwipe() = SymbolGroup.values().filter { it != SymbolGroup.EMOJI }
+        private fun groupsForSwipe() = SymbolGroup.entries.filter { it != SymbolGroup.EMOJI }
     }
 
     private fun renderKeyboard() {
@@ -864,7 +860,9 @@ class AiImeService : InputMethodService() {
                 et.selectionStart in 1..full.length -> et.selectionStart
                 else -> full.length
             }
-            Diag.d("undo try: cursor=$cursor len=${full.length} text=\"$text\" full=\"${full.take(20)}\"")
+            if (BuildConfig.DEBUG) {
+                Diag.d("undo try: cursor=$cursor len=${full.length} text=\"$text\" full=\"${full.take(20)}\"")
+            }
             if (cursor < text.length || full.length < cursor) return
             if (full.substring(cursor - text.length, cursor) != text) {
                 Diag.d("undo skip: 文本不匹配")
@@ -954,17 +952,6 @@ class AiImeService : InputMethodService() {
         return type and InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
     }
 
-
-    /** 设置页改了布局/方案后，下一次刷新立刻跟上，不用等重新弹键盘。 */
-    private fun syncLayoutIfNeeded() {
-        val want = Prefs.keyboardLayout
-        val wantHeight = Prefs.keyboardHeightPct
-        if (want == layout && wantHeight == builtHeightPct) return
-        layout = want
-        Diag.d("layout changed $layout -> $want, height $builtHeightPct -> $wantHeight")
-        applyLayoutSchema()
-        renderKeyboard()
-    }
 
     /** 九宫格对应的 Rime 方案；切回全键盘时恢复用户原来的方案。 */
     private fun applyLayoutSchema() {
@@ -1315,7 +1302,9 @@ class AiImeService : InputMethodService() {
             val tPred = System.nanoTime()
             predictList = PredictEngine.suggest(text.trim(), Prefs.predictCount)
             Perf.mark("commit.predict", tPred)
-            Diag.d("commit \"$text\" predict=${predictList.joinToString("|")}")
+            if (BuildConfig.DEBUG) {
+                Diag.d("commit \"$text\" predict=${predictList.joinToString("|")}")
+            }
         } else {
             predictList = emptyList()
         }
@@ -1327,7 +1316,7 @@ class AiImeService : InputMethodService() {
     private val deleteStreak = DeleteStreak()
     private var clearHintPending = false
 
-    private var deletePulse: android.animation.ObjectAnimator? = null
+    private var deletePulse: android.animation.AnimatorSet? = null
 
     private fun countDeleteForHint() {
         // 键盘不可见、或者已经提示过，都别消耗这次机会
@@ -1379,6 +1368,7 @@ class AiImeService : InputMethodService() {
             .forEach { it.repeatCount = 2 }
         set.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (deletePulse === animation) deletePulse = null
                 key.alpha = 1f
                 key.scaleX = 1f
                 key.scaleY = 1f
@@ -1386,7 +1376,7 @@ class AiImeService : InputMethodService() {
                 key.setTextColor(pal.onSurface)
             }
         })
-        deletePulse = null
+        deletePulse = set
         runCatching { set.start() }
     }
 
@@ -1463,12 +1453,9 @@ class AiImeService : InputMethodService() {
     private fun generate(manual: Boolean, skipAccessCheck: Boolean = false) =
         cards.generate(manual, skipAccessCheck)
 
-    private fun renderSuggestions(list: List<String>) = cards.show(list)
-
     private fun showPlaceholder(text: String, onClick: (() -> Unit)? = null) =
         cards.placeholder(text, onClick)
 
-    private fun showSetupPrompt() = cards.setupPrompt()
     /** 回复候选的长按菜单：复制，或按不同方向重写这一条 */
     private fun showReplyActions(view: TextView) {
         showPanelDialog(
@@ -1477,8 +1464,8 @@ class AiImeService : InputMethodService() {
             listOf(
                 getString(R.string.reply_copy) to {
                     closePanel()
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("reply", view.text))
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("reply", view.text))
                     toast(getString(R.string.toast_copied))
                 },
                 getString(R.string.reply_rephrase) to {
@@ -1581,7 +1568,7 @@ class AiImeService : InputMethodService() {
 
     /** 仅调试用：模拟检测到新版本，验证顶部更新条的排版；不发网络请求。 */
     fun debugShowUpdate(version: String) {
-        val b = binding ?: return
+        if (binding == null) return
         val fake = Updater.Info(
             versionCode = 999,
             versionName = version.ifBlank { "9.9.9" },
@@ -1690,8 +1677,6 @@ class AiImeService : InputMethodService() {
     }
 
     private fun closeAskPanel() = ask.close()
-
-    private fun renderAskCtx() = ask.renderCtx()
 
     private fun renderAskPanel() = ask.render()
 
@@ -1829,9 +1814,6 @@ class AiImeService : InputMethodService() {
         override fun applyVoiceFix(fix: String) = voice.applyFix(fix)
         override fun dropVoiceFix() = voice.dropFix()
         override fun predictList() = predictList
-        override fun clearPredict() {
-            predictList = emptyList()
-        }
         override fun smartSuggestion(): String? = smart.suggestion
         override fun smartPending(): Boolean = smart.pending
         override fun smartBusy(): Boolean = smart.busy
@@ -1860,6 +1842,7 @@ class AiImeService : InputMethodService() {
 
     /** 停一下再问用的定时器；重排前先撤掉上一次 */
     private var smartTask: (() -> Unit)? = null
+    private var smartJob: Job? = null
     private val smartTick = Runnable { smartTask?.invoke() }
 
     private val smartHost: SmartCompose.Host = object : SmartCompose.Host {
@@ -1904,19 +1887,27 @@ class AiImeService : InputMethodService() {
                 done(null)
                 return
             }
+            smartJob?.cancel()
             // 网络请求不能占主线程：候选栏是按键路径上的东西，卡住就是打字卡住
-            Thread {
-                val raw = runCatching {
-                    AiClient.chat(
-                        p,
-                        SMART_SYSTEM,
-                        "已有内容：$context",
-                        maxTokens = 40,
-                        temperature = 0.9
-                    )
-                }.getOrNull()
-                handler.post { done(raw) }
-            }.apply { isDaemon = true }.start()
+            smartJob = scope.launch {
+                val raw = try {
+                    withContext(Dispatchers.IO) {
+                        AiClient.chat(
+                            p,
+                            SMART_SYSTEM,
+                            "已有内容：$context",
+                            maxTokens = 40,
+                            temperature = 0.9,
+                            readTimeoutMs = 8_000
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                if (isActive) done(raw)
+            }
         }
 
         override fun onChanged(text: String?) {
@@ -1932,6 +1923,8 @@ class AiImeService : InputMethodService() {
         override fun cancelScheduled() {
             handler.removeCallbacks(smartTick)
             smartTask = null
+            smartJob?.cancel()
+            smartJob = null
         }
     }
 
@@ -1945,9 +1938,6 @@ class AiImeService : InputMethodService() {
     }
 
     private fun applyBarSwap(showBar: Boolean) = bar.applySwap(showBar)
-
-    /** 候选栏是否正占着状态区的位置（诊断日志用） */
-    private val barSwapActive get() = bar.swapActive
 
     // endregion
 
@@ -2072,7 +2062,7 @@ class AiImeService : InputMethodService() {
         override fun text(text: String, color: Int, sizeSp: Float) = panelText(text, color, sizeSp)
         override fun content() = binding?.panelContent
         override fun openFit(title: String) {
-            binding?.let { openPanel(it, title, fitContent = true) }
+            openPanel(title, fitContent = true)
         }
         override fun panelVisible() = binding?.panel?.visibility == View.VISIBLE
         override fun close() = closePanel()
@@ -2089,6 +2079,7 @@ class AiImeService : InputMethodService() {
         override fun undo() = undoLastCommit()
         override fun rewrite(instruction: String) = aiRewrite(instruction)
         override fun hasConnection() = currentInputConnection != null
+        override fun isSecureInput() = secureInput
     }
 
     /** 编辑工具栏：问 AI / 全选 / 复制 / 粘贴 / 清空 */
@@ -2116,7 +2107,7 @@ class AiImeService : InputMethodService() {
             panelText(text, color, sizeSp)
         override fun content(): LinearLayout? = binding?.panelContent
         override fun open(title: String) {
-            binding?.let { openPanel(it, title) }
+            openPanel(title)
         }
         override fun close() = closePanel()
         override fun tapFeedback(v: View) = this@AiImeService.tapFeedback(v)
@@ -2160,6 +2151,10 @@ class AiImeService : InputMethodService() {
     }
 
     private fun showAskAi() {
+        if (secureInput) {
+            toast(getString(R.string.kb_secure_hint))
+            return
+        }
         val provider = Prefs.activeProvider() ?: return
         if (!provider.ready) {
             toast(getString(R.string.voice_need_provider))
@@ -2198,7 +2193,7 @@ class AiImeService : InputMethodService() {
         override fun toast(text: String) = this@AiImeService.toast(text)
         override fun text(text: String, color: Int, sizeSp: Float) = panelText(text, color, sizeSp)
         override fun open(title: String) {
-            binding?.let { openPanel(it, title) }
+            openPanel(title)
         }
         override fun content() = binding?.panelContent
         override fun close() = closePanel()
@@ -2269,6 +2264,9 @@ class AiImeService : InputMethodService() {
         override fun onSurface() = pal.onSurface
         override fun button(label: String, onClick: () -> Unit) =
             toolButton(label, onClick)
+        override fun onClose() {
+            askStream.cancel()
+        }
     }
 
     // endregion
@@ -2287,7 +2285,7 @@ class AiImeService : InputMethodService() {
         override fun muted() = pal.muted
         override fun onSurface() = pal.onSurface
         override fun openPanel(title: String) {
-            this@AiImeService.binding?.let { openPanel(it, title) }
+            this@AiImeService.openPanel(title)
         }
 
         override fun closePanel() = this@AiImeService.closePanel()
@@ -2326,14 +2324,18 @@ class AiImeService : InputMethodService() {
      * 选中状态下 commitText 会自动替换选区，不用手动删。
      */
     private fun aiRewrite(instruction: String) {
-        val ic = currentInputConnection ?: return
+        if (secureInput) {
+            toast(getString(R.string.kb_secure_hint))
+            return
+        }
+        val origIc = currentInputConnection ?: return
         val provider = Prefs.activeProvider() ?: return
         if (!provider.ready) {
             toast(getString(R.string.voice_need_provider))
             return
         }
         val et = runCatching {
-            ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
+            origIc.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
         }.getOrNull() ?: return
         val full = et.text?.toString().orEmpty()
         if (full.isBlank()) return
@@ -2343,22 +2345,48 @@ class AiImeService : InputMethodService() {
         val target = if (hasSelection) full.substring(st, en) else full
 
         scope.launch {
-            val result = runCatching {
+            val result = try {
                 ReplyEngine.rewrite(provider, target, instruction)
-            }.getOrNull()
-            Diag.d("ai rewrite result: \"${result?.take(60)}\"")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (BuildConfig.DEBUG) Diag.d("ai rewrite result: \"${result?.take(60)}\"")
             if (result.isNullOrBlank()) {
                 toast(getString(R.string.voice_failed))
                 return@launch
             }
+            if (secureInput) return@launch
+            val curIc = currentInputConnection ?: return@launch
+            if (curIc !== origIc) {
+                Diag.d("ai rewrite skipped: InputConnection changed")
+                return@launch
+            }
+            val curEt = runCatching {
+                curIc.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
+            }.getOrNull() ?: return@launch
+            val curFull = curEt.text?.toString().orEmpty()
+            val intact = if (hasSelection) {
+                curEt.selectionStart == st && curEt.selectionEnd == en &&
+                    TextPatch.tailMatches(curFull, en, target)
+            } else {
+                curFull.length == full.length &&
+                    TextPatch.tailMatches(curFull, curFull.length, full)
+            }
+            if (!intact) {
+                Diag.d("ai rewrite skipped: text changed")
+                toast(getString(R.string.voice_fix_skipped))
+                return@launch
+            }
             runCatching {
-                ic.beginBatchEdit()
+                curIc.beginBatchEdit()
                 if (!hasSelection) {
                     // 整段替换：先全选再提交
-                    ic.setSelection(0, full.length)
+                    curIc.setSelection(0, curFull.length)
                 }
-                ic.commitText(result, 1)
-                ic.endBatchEdit()
+                curIc.commitText(result, 1)
+                curIc.endBatchEdit()
                 // 面板挡着正文，不给个回执用户以为没反应
                 toast(getString(R.string.tools_rewritten))
             }.onFailure { Diag.e("ai rewrite apply failed", it) }
@@ -2387,7 +2415,7 @@ class AiImeService : InputMethodService() {
 
     private fun showSchemaPanel() {
         val b = binding ?: return
-        openPanel(b, getString(R.string.schema_panel_title))
+        openPanel(getString(R.string.schema_panel_title))
         val list = RimeEngine.schemas()
         if (list.isEmpty()) {
             b.panelContent.addView(panelText(getString(R.string.schema_panel_empty), pal.muted, 12f))
@@ -2583,7 +2611,7 @@ class AiImeService : InputMethodService() {
     private fun showContextPanel() {
         val b = binding ?: return
         val ctx = ScreenContextStore.current
-        openPanel(b, getString(R.string.kb_context_title))
+        openPanel(getString(R.string.kb_context_title))
         if (ctx == null) {
             val blocked = ScreenContextStore.lastEmptyLabel
             when {
@@ -2641,7 +2669,7 @@ class AiImeService : InputMethodService() {
 
     private fun showAccountPanel() {
         val b = binding ?: return
-        openPanel(b, getString(R.string.account_section))
+        openPanel(getString(R.string.account_section))
         val providers = Prefs.providers()
         if (providers.isEmpty()) {
             b.panelContent.addView(panelText(getString(R.string.account_empty), pal.muted, 12f))
@@ -2712,12 +2740,8 @@ class AiImeService : InputMethodService() {
         })
     }
 
-    /**
-     * 打开内嵌面板（开关、高度模式、淡出都在 [ImePanel]）。
-     *
-     * 保留 [b] 参数只为兼容调用点：面板始终作用于当前 binding。
-     */
-    private fun openPanel(b: ViewKeyboardBinding, title: String, fitContent: Boolean = false) =
+    /** 打开内嵌面板（开关、高度模式、淡出都在 [ImePanel]）。 */
+    private fun openPanel(title: String, fitContent: Boolean = false) =
         panel.open(title, fitContent)
 
     private fun closePanel() = panel.close()
@@ -2725,7 +2749,6 @@ class AiImeService : InputMethodService() {
     private fun panelText(text: String, color: Int, size: Float): TextView =
         panel.text(text, color, size)
 
-    // region 版本更新
     // region 版本更新
 
     private val update by lazy {
@@ -2739,7 +2762,7 @@ class AiImeService : InputMethodService() {
         )
     }
 
-    private fun maybeCheckUpdate(b: ViewKeyboardBinding) = update.maybeCheck()
+    private fun maybeCheckUpdate() = update.maybeCheck()
 
     private fun openUpdatePage() = update.openPage(this)
 

@@ -1,11 +1,14 @@
 package com.aiime.keyboard
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.LinearLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.databinding.ActivityOnboardingBinding
 import com.aiime.keyboard.rime.RimeEngine
@@ -25,6 +28,18 @@ class OnboardingActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityOnboardingBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        if (Build.VERSION.SDK_INT >= 35) {
+            val padL = binding.root.paddingLeft
+            val padT = binding.root.paddingTop
+            val padR = binding.root.paddingRight
+            val padB = binding.root.paddingBottom
+            ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                v.setPadding(padL + bars.left, padT + bars.top, padR + bars.right, padB + bars.bottom)
+                insets
+            }
+        }
 
         // 用户在看引导的时候顺手把词库部署掉，等真正打字就不用再等
         RimeEngine.prepareAsync(this) { ok -> Diag.d("onboarding rime prepare ok=$ok") }

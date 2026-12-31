@@ -9,8 +9,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
-import com.aiime.keyboard.data.Prefs
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
+import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.ime.AiImeService
 
 /**
@@ -21,24 +22,26 @@ class ScreenReaderService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val scanTask = Runnable { scan() }
+    private val ocrRetryTask = Runnable { scan() }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         // takeScreenshot() 依赖系统给无障碍服务的截图能力，SDK 里没有可写的公开 flag，
         // 权限由系统按服务连接状态直接放行；这里只记一条日志，失败时从 errCode 反查。
-        Diag.d("a11y connected sdk=${Build.VERSION.SDK_INT}")
+        if (BuildConfig.DEBUG) Diag.d("a11y connected sdk=${Build.VERSION.SDK_INT}")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        handler.removeCallbacksAndMessages(null)
         ScreenContextStore.clear()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         instance = null
-        handler.removeCallbacks(scanTask)
+        handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
@@ -60,22 +63,31 @@ class ScreenReaderService : AccessibilityService() {
         if (!Prefs.captureEnabled) return
         if (AiImeService.secureInput) return
         val root = runCatching { rootInActiveWindow }.getOrNull() ?: return
-        val pkg = root.packageName?.toString().orEmpty()
-        if (pkg.isEmpty() || pkg == packageName) return
-        val ctx = runCatching { ScreenTextExtractor.extract(this, root) }.getOrNull()
-        if (ctx == null) {
-            // 节点树被目标应用藏起来了（微信 8.0.52+ 就是空的），或这一页确实没有文字。
-            // 记下来，状态栏才能说「读不到」而不是一直等下去。
-            Diag.d("scan empty pkg=$pkg children=${root.childCount} cls=${root.className}")
-            val label = ScreenTextExtractor.appLabel(this, pkg)
-            ScreenContextStore.noteEmpty(pkg, label)
-            // 读屏拿不到就换条路：截图 + 本地 OCR（离线，不联网）
-            ocrFallback(pkg, label)
-            return
+        try {
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg.isEmpty() || pkg == packageName) return
+            val ctx = runCatching { ScreenTextExtractor.extract(this, root) }.getOrNull()
+            if (ctx == null) {
+                // 节点树被目标应用藏起来了（微信 8.0.52+ 就是空的），或这一页确实没有文字。
+                // 记下来，状态栏才能说「读不到」而不是一直等下去。
+                if (BuildConfig.DEBUG) {
+                    Diag.d("scan empty pkg=$pkg children=${root.childCount} cls=${root.className}")
+                }
+                val label = ScreenTextExtractor.appLabel(this, pkg)
+                ScreenContextStore.noteEmpty(pkg, label)
+                // 读屏拿不到就换条路：截图 + 本地 OCR（离线，不联网）
+                ocrFallback(pkg, label)
+                return
+            }
+            if (BuildConfig.DEBUG) {
+                Diag.d("capture ${ctx.appLabel}(${ctx.packageName}) lines=${ctx.lines.size} chat=${ctx.isChat}")
+                Diag.d("  tail: " + ctx.lines.takeLast(5).joinToString(" / "))
+            }
+            ScreenContextStore.update(ctx)
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
         }
-        Diag.d("capture ${ctx.appLabel}(${ctx.packageName}) lines=${ctx.lines.size} chat=${ctx.isChat}")
-        Diag.d("  tail: " + ctx.lines.takeLast(5).joinToString(" / "))
-        ScreenContextStore.update(ctx)
     }
 
     /**
@@ -86,7 +98,13 @@ class ScreenReaderService : AccessibilityService() {
     private var ocrFailures = 0
     private var ocrFailurePkg: String? = null
 
+    private fun scheduleOcrRetry() {
+        handler.removeCallbacks(ocrRetryTask)
+        handler.postDelayed(ocrRetryTask, OCR_RETRY_DELAY_MS)
+    }
+
     private fun ocrFallback(pkg: String, label: String) {
+        if (!ScreenOcr.supported) return
         // 安全输入模式下绝不截图 OCR（密码/验证码界面不能进 OCR）
         if (AiImeService.secureInput) return
         // 面板（工具/上下文/账号/问 AI）画在输入法窗口里，截图会把面板自己的字当成聊天内容
@@ -96,15 +114,18 @@ class ScreenReaderService : AccessibilityService() {
             ocrFailures = 0
         }
         val launched = ScreenOcr.capture(this, pkg) { lines ->
+            if (!AiImeService.isVisible || !Prefs.captureEnabled || AiImeService.secureInput) {
+                return@capture
+            }
             if (lines.isEmpty()) {
                 // 键盘刚弹出时聊天区可能还没画完、或截图被节流挡下，一次失败不算数：
                 // 隔一会儿自动重试几次，成功后上下文监听会触发自动生成。
                 ocrFailures++
-                if (ocrFailures <= OCR_MAX_RETRIES && AiImeService.isVisible &&
+                if (ocrFailures <= OCR_MAX_RETRIES &&
                     !AiImeService.overlayOpen && !ScreenContextStore.screenshotBlocked
                 ) {
-                    Diag.d("ocr retry $ocrFailures pkg=$pkg")
-                    handler.postDelayed({ scan() }, OCR_RETRY_DELAY_MS)
+                    if (BuildConfig.DEBUG) Diag.d("ocr retry $ocrFailures pkg=$pkg")
+                    scheduleOcrRetry()
                 }
                 return@capture
             }
@@ -118,10 +139,16 @@ class ScreenReaderService : AccessibilityService() {
                 )
             )
         }
-        // 被节流/并发挡下时 capture 返回 false 且不会回调，同样安排一次重试，
+        // 被节流/并发挡下时 capture 返回 false 且不会回调，同样按上限安排一次重试，
         // 否则键盘弹出后那两次补扫都可能撞在节流窗里，OCR 永远不跑。
-        if (!launched && ocrFailures < OCR_MAX_RETRIES) {
-            handler.postDelayed({ scan() }, OCR_RETRY_DELAY_MS)
+        if (!launched) {
+            ocrFailures++
+            if (ocrFailures <= OCR_MAX_RETRIES && AiImeService.isVisible &&
+                Prefs.captureEnabled && !AiImeService.secureInput &&
+                !AiImeService.overlayOpen && !ScreenContextStore.screenshotBlocked
+            ) {
+                scheduleOcrRetry()
+            }
         }
     }
 

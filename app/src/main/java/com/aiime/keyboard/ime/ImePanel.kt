@@ -38,6 +38,9 @@ class ImePanel(private val host: Host) {
 
         /** 面板底部的操作按钮，样式和键盘工具键一致 */
         fun button(label: String, onClick: () -> Unit): TextView
+
+        /** 面板关闭时的附加清理（如取消流式请求） */
+        fun onClose() = Unit
     }
 
     /** 当前是否「高度贴内容」模式（工具面板用） */
@@ -75,6 +78,7 @@ class ImePanel(private val host: Host) {
     }
 
     fun close() {
+        host.onClose()
         val b = host.binding() ?: return
         b.panel.visibility = View.GONE
         // 还原成「吃满键盘区」的常态，否则再打开别的面板会继续贴着内容收

@@ -8,7 +8,9 @@ import com.aiime.keyboard.Diag
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import kotlin.math.sqrt
 
 /**
  * 极简录音器：16kHz / 16bit / 单声道 PCM，停止时补 WAV 头。
@@ -21,17 +23,29 @@ class VoiceRecorder {
     companion object {
         private const val SAMPLE_RATE = 16000
         private const val MAX_SECONDS = 30
+        /** 超过约 4 秒缓冲时重建 ByteArrayOutputStream，避免长期占住峰值数组 */
+        private const val MAX_PCM_BUFFER_BYTES = SAMPLE_RATE * 2 * 4
 
         /** 给裸 PCM 加 44 字节 WAV 头 */
         fun toWav(pcmData: ByteArray): ByteArray {
             val channels = 1
             val bitsPerSample = 16
             val byteRate = SAMPLE_RATE * channels * bitsPerSample / 8
-            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-                put("RIFF".toByteArray(Charsets.US_ASCII))
+            val out = ByteArray(44 + pcmData.size)
+            ByteBuffer.wrap(out, 0, 44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put('R'.code.toByte())
+                put('I'.code.toByte())
+                put('F'.code.toByte())
+                put('F'.code.toByte())
                 putInt(36 + pcmData.size)
-                put("WAVE".toByteArray(Charsets.US_ASCII))
-                put("fmt ".toByteArray(Charsets.US_ASCII))
+                put('W'.code.toByte())
+                put('A'.code.toByte())
+                put('V'.code.toByte())
+                put('E'.code.toByte())
+                put('f'.code.toByte())
+                put('m'.code.toByte())
+                put('t'.code.toByte())
+                put(' '.code.toByte())
                 putInt(16)
                 putShort(1)
                 putShort(channels.toShort())
@@ -39,22 +53,34 @@ class VoiceRecorder {
                 putInt(byteRate)
                 putShort((channels * bitsPerSample / 8).toShort())
                 putShort(bitsPerSample.toShort())
-                put("data".toByteArray(Charsets.US_ASCII))
+                put('d'.code.toByte())
+                put('a'.code.toByte())
+                put('t'.code.toByte())
+                put('a'.code.toByte())
                 putInt(pcmData.size)
-            }.array()
-
-            return ByteArrayOutputStream(header.size + pcmData.size).apply {
-                write(header)
-                write(pcmData)
-            }.toByteArray()
+            }
+            System.arraycopy(pcmData, 0, out, 44, pcmData.size)
+            return out
         }
     }
 
-    private var record: AudioRecord? = null
-    private var worker: Thread? = null
+    private class RecordSession(val record: AudioRecord) {
+        val released = AtomicBoolean(false)
+        val releaseDeferred = AtomicBoolean(false)
+        @Volatile
+        var worker: Thread? = null
+    }
+
+    private val stateLock = Any()
+    private var session: RecordSession? = null
+
+    @Volatile
     private var stopped = true
-    private val pcm = ByteArrayOutputStream()
+
+    @Volatile
     private var startedAt = 0L
+
+    private var pcm = ByteArrayOutputStream()
 
     /** 当前累计但还没被取走的音频（分段识别时按段取走） */
     private val lock = Any()
@@ -70,11 +96,17 @@ class VoiceRecorder {
     val isRecording: Boolean get() = !stopped
 
     /** 已录制毫秒数，用于 UI 显示或超时判断 */
-    val elapsedMs: Long get() = if (startedAt == 0L) 0 else System.currentTimeMillis() - startedAt
+    val elapsedMs: Long
+        get() {
+            val start = startedAt
+            return if (start == 0L) 0 else System.currentTimeMillis() - start
+        }
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
-        if (!stopped) return true
+        synchronized(stateLock) {
+            if (!stopped) return true
+        }
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -98,52 +130,99 @@ class VoiceRecorder {
             return false
         }
 
-        pcm.reset()
-        stopped = false
-        startedAt = System.currentTimeMillis()
-        record = rec
+        val newSession = RecordSession(rec)
+        synchronized(lock) {
+            resetPcmLocked()
+            chunkPeak = 0f
+        }
+        level = 0f
+        synchronized(stateLock) {
+            if (!stopped) {
+                rec.release()
+                return true
+            }
+            stopped = false
+            startedAt = System.currentTimeMillis()
+            session = newSession
+        }
         runCatching { rec.startRecording() }.onFailure {
             Diag.e("recorder start failed", it)
-            stopped = true
-            rec.release()
-            record = null
+            synchronized(stateLock) {
+                if (session === newSession) {
+                    session = null
+                    stopped = true
+                    startedAt = 0L
+                }
+            }
+            if (newSession.released.compareAndSet(false, true)) {
+                runCatching { rec.release() }
+            }
             return false
         }
 
-        worker = thread(name = "voice-recorder", isDaemon = true) {
+        val workerThread = thread(start = false, name = "voice-recorder", isDaemon = true) {
             val buf = ByteArray(bufferSize)
-            while (!stopped) {
-                val n = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(-1)
-                if (n > 0) {
-                    pcm.write(buf, 0, n)
-                    level = rms(buf, n)
-                    synchronized(lock) {
-                        if (level > chunkPeak) chunkPeak = level
+            try {
+                while (!stopped) {
+                    val n = runCatching { rec.read(buf, 0, buf.size) }.getOrDefault(-1)
+                    if (n > 0) {
+                        val rmsLevel = rms(buf, n)
+                        level = rmsLevel
+                        val wrote = synchronized(lock) {
+                            if (stopped) return@synchronized false
+                            pcm.write(buf, 0, n)
+                            if (rmsLevel > chunkPeak) chunkPeak = rmsLevel
+                            true
+                        }
+                        if (!wrote) break
+                    } else if (n < 0) {
+                        break
                     }
-                } else if (n < 0) {
-                    break
+                    if (elapsedMs >= MAX_SECONDS * 1000L) break
                 }
-                if (elapsedMs >= MAX_SECONDS * 1000L) break
+            } finally {
+                val ownedByWorker = synchronized(stateLock) {
+                    if (session === newSession) {
+                        session = null
+                        stopped = true
+                        startedAt = 0L
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (ownedByWorker || newSession.releaseDeferred.get()) {
+                    runCatching { rec.stop() }
+                    if (newSession.released.compareAndSet(false, true)) {
+                        runCatching { rec.release() }
+                    }
+                }
             }
+        }
+        val shouldStart = synchronized(stateLock) {
+            if (session === newSession) {
+                newSession.worker = workerThread
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            workerThread.start()
         }
         return true
     }
 
     /** 停止录音并返回剩余裸 PCM；没有有效音频时返回 null。 */
     fun stop(): ByteArray? {
-        if (stopped) return null
-        stopped = true
-        runCatching { worker?.join(800) }
-        worker = null
-        runCatching { record?.stop() }
-        runCatching { record?.release() }
-        record = null
-        startedAt = 0
-
-        val data = pcm.toByteArray()
-        pcm.reset()
-        synchronized(lock) { chunkPeak = 0f }
-        // 少于 0.3 秒基本是误触
+        stopAndWait()
+        val data = synchronized(lock) {
+            val bytes = pcm.toByteArray()
+            resetPcmLocked()
+            chunkPeak = 0f
+            bytes
+        }
+        // 少于 0.1 秒基本是误触
         if (data.size < SAMPLE_RATE / 10 * 2) return null
         return data
     }
@@ -159,8 +238,45 @@ class VoiceRecorder {
         synchronized(lock) {
             if (pcm.size() < SAMPLE_RATE / 4 * 2) return null
             val bytes = pcm.toByteArray()
-            pcm.reset()
+            resetPcmLocked()
+            chunkPeak = 0f
             return bytes
+        }
+    }
+
+    private fun resetPcmLocked() {
+        if (pcm.size() > MAX_PCM_BUFFER_BYTES) {
+            pcm = ByteArrayOutputStream()
+        } else {
+            pcm.reset()
+        }
+    }
+
+    private fun stopAndWait() {
+        val active = synchronized(stateLock) {
+            val current = session
+            session = null
+            stopped = true
+            startedAt = 0L
+            current
+        } ?: return
+
+        val rec = active.record
+        val th = active.worker
+        runCatching { rec.stop() }
+        if (th != null && th !== Thread.currentThread()) {
+            runCatching { th.join(1000) }
+        }
+        if (th == null || th === Thread.currentThread() || !th.isAlive) {
+            if (active.released.compareAndSet(false, true)) {
+                runCatching { rec.release() }
+            }
+        } else {
+            // 极端情况下 read() 未能及时退出：交给 worker finally 释放，避免 native 崩溃
+            active.releaseDeferred.set(true)
+            if (!th.isAlive && active.released.compareAndSet(false, true)) {
+                runCatching { rec.release() }
+            }
         }
     }
 
@@ -174,18 +290,16 @@ class VoiceRecorder {
             i += 2
         }
         val count = (len / 2).coerceAtLeast(1)
-        return (Math.sqrt(sum / count) / 32768.0).toFloat()
+        return (sqrt(sum / count) / 32768.0).toFloat()
     }
 
     fun cancel() {
-        stopped = true
-        worker = null
-        runCatching { record?.stop() }
-        runCatching { record?.release() }
-        record = null
-        pcm.reset()
-        synchronized(lock) { chunkPeak = 0f }
-        startedAt = 0
+        stopAndWait()
+        synchronized(lock) {
+            resetPcmLocked()
+            chunkPeak = 0f
+        }
+        level = 0f
     }
 
 }

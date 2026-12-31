@@ -2,6 +2,7 @@ package com.aiime.keyboard
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -10,6 +11,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.data.ProviderType
 import com.aiime.keyboard.data.VendorGroup
@@ -50,6 +53,18 @@ class VendorPickerActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityVendorPickerBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        if (Build.VERSION.SDK_INT >= 35) {
+            val padL = binding.root.paddingLeft
+            val padT = binding.root.paddingTop
+            val padR = binding.root.paddingRight
+            val padB = binding.root.paddingBottom
+            ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                v.setPadding(padL + bars.left, padT + bars.top, padR + bars.right, padB + bars.bottom)
+                insets
+            }
+        }
 
         selectMode = intent.getBooleanExtra(EXTRA_SELECT, false)
         currentType = intent.getStringExtra(EXTRA_CURRENT)

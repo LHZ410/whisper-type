@@ -17,9 +17,10 @@ object BackupManager {
 
     const val FORMAT_VERSION = 1
 
-    /** 导出为加密后的 Base64 文本。密码至少 6 位，太弱直接拒绝。 */
+    /** 导出为加密后的 Base64 文本。密码至少 8 位，太弱直接拒绝。 */
+    @Suppress("UNUSED_PARAMETER")
     fun export(context: Context, password: String): String {
-        require(password.length >= 6) { "导出密码至少需要 6 位" }
+        require(password.length >= 8) { "导出密码至少需要 8 位" }
         val root = JSONObject()
         root.put("v", FORMAT_VERSION)
         root.put("exportedAt", System.currentTimeMillis())
@@ -42,6 +43,7 @@ object BackupManager {
     }
 
     /** 导入并恢复。返回 null 表示成功，否则返回给用户看的错误信息。 */
+    @Suppress("UNUSED_PARAMETER")
     fun import(context: Context, payload: String, password: String): String? {
         return try {
             val root = JSONObject(String(BackupCrypto.decode(payload, password), Charsets.UTF_8))
@@ -69,6 +71,7 @@ object BackupManager {
                 Prefs.saveProviders(providers)
                 if (active.isNotEmpty()) Prefs.setActiveId(active)
                 Prefs.phrasesRaw = phrases
+                PhraseStore.invalidate()
                 Prefs.handwritingAk = cfg.optString("handwritingAk", "")
                 Prefs.handwritingSk = cfg.optString("handwritingSk", "")
                 CandidateMemory.importRaw(candidateRaw)
@@ -80,6 +83,7 @@ object BackupManager {
                         Prefs.saveProviders(prevProviders)
                         if (prevActive.isNotEmpty()) Prefs.setActiveId(prevActive)
                         Prefs.phrasesRaw = prevPhrases
+                        PhraseStore.invalidate()
                         Prefs.handwritingAk = prevAk
                         Prefs.handwritingSk = prevSk
                         CandidateMemory.importRaw(prevCand)

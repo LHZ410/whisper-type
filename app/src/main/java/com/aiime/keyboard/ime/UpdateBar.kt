@@ -41,7 +41,6 @@ class UpdateBar(
         if (checking) return
         if (Updater.manifestUrl().isEmpty()) return
         if (System.currentTimeMillis() - Prefs.updateLastCheck < Updater.AUTO_CHECK_INTERVAL_MS) return
-        Prefs.updateLastCheck = System.currentTimeMillis()
         checking = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -49,6 +48,7 @@ class UpdateBar(
                     .onFailure { Diag.d("update(svc) failed: ${it.message}") }
             }
             checking = false
+            if (result.isSuccess) Prefs.updateLastCheck = System.currentTimeMillis()
             val info = result.getOrNull() ?: return@launch
             Updater.cachedLatest = info
             render(info)

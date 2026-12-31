@@ -192,9 +192,6 @@ object Skins {
         val key = id?.let { LEGACY_IDS[it] ?: it }
         return ALL.firstOrNull { it.id == key } ?: DEFAULT
     }
-
-    /** 皮肤组名（按 [Skin.family] 首次出现的顺序），选择器按这个分组渲染。 */
-    fun families(): List<String> = ALL.mapNotNull { it.family }.distinct()
 }
 
 

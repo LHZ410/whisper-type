@@ -9,6 +9,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.aiime.keyboard.BuildConfig
 import com.aiime.keyboard.Diag
 import com.aiime.keyboard.R
 import com.aiime.keyboard.ai.AiException
@@ -22,6 +23,7 @@ import com.aiime.keyboard.context.ScreenReaderService
 import com.aiime.keyboard.data.Prefs
 import com.aiime.keyboard.theme.SkinDrawables
 import com.aiime.keyboard.theme.SkinPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -72,6 +74,10 @@ class SuggestionController(
 
     private val handler = Handler(Looper.getMainLooper())
 
+    fun cancelPending() {
+        handler.removeCallbacksAndMessages(null)
+    }
+
     /** 等截图 OCR 把上下文送进来（最多约 7 秒），到了就生成，超时按无上下文生成并提示。 */
     private fun waitForOcrThenGenerate(attemptsLeft: Int) {
         handler.postDelayed({
@@ -92,6 +98,7 @@ class SuggestionController(
 
     /** 换会话 / 清空上下文时调用 */
     fun reset() {
+        cancelPending()
         suggestions = emptyList()
         lastSignature = null
     }
@@ -150,27 +157,34 @@ class SuggestionController(
 
         scope.launch {
             val scene = ScenePolicy.of(ctx?.packageName, ctx?.appLabel)
-            val result = runCatching {
-                ReplyEngine.suggest(
-                    provider, ctx, draft, Prefs.suggestCount,
-                    Prefs.tone,
-                    if (Prefs.sceneTone) scene else AppScene.OTHER
+            val result = try {
+                Result.success(
+                    ReplyEngine.suggest(
+                        provider, ctx, draft, Prefs.suggestCount,
+                        Prefs.tone,
+                        if (Prefs.sceneTone) scene else AppScene.OTHER
+                    )
                 )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            } finally {
+                generating = false
+                host.progress()?.visibility = View.GONE
             }
-            generating = false
-            host.progress()?.visibility = View.GONE
             result.onSuccess { list ->
-                Diag.d("suggest ${list.size}: ${list.joinToString(" | ")}")
+                if (BuildConfig.DEBUG) Diag.d("suggest ${list.size}: ${list.joinToString(" | ")}")
                 suggestions = list
                 show(list)
             }.onFailure { e ->
                 Diag.e("generate failed", e)
                 val msg = when (e) {
                     is AiException -> e.message
-                    else -> e.message ?: "未知错误"
-                }
+                    else -> e.message
+                }?.takeIf { it.isNotBlank() } ?: "未知错误"
                 // 公共试用通道没有配额保障，被限流时要说清楚换哪条路，而不是甩一串 503
-                val hint = if (provider.id == Prefs.ID_TRIAL && msg != null &&
+                val hint = if (provider.id == Prefs.ID_TRIAL &&
                     (msg.contains("503") || msg.contains("429") || msg.contains("limit"))
                 ) {
                     "\n\n试用 AI 正在限流。去「设置 → 模型服务商」配一个自己的模型，" +
@@ -178,7 +192,7 @@ class SuggestionController(
                 } else {
                     ""
                 }
-                placeholder(host.string(R.string.toast_generate_failed, msg.toString()) + hint)
+                placeholder(host.string(R.string.toast_generate_failed, msg) + hint)
             }
         }
     }
@@ -274,9 +288,13 @@ class SuggestionController(
         val original = view.text.toString()
         view.alpha = 0.5f
         scope.launch {
-            val result = runCatching {
+            val result = try {
                 ReplyEngine.rewrite(provider, original, instruction)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
             view.alpha = 1f
             if (!result.isNullOrBlank()) view.text = result
             else host.toast(host.string(R.string.voice_failed))

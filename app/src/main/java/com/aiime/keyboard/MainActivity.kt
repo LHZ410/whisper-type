@@ -37,6 +37,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
 
 /** 键盘顶部更新条点进来时带这个标记：跳过节流，直接弹更新窗 */
 const val EXTRA_OPEN_UPDATE = "open_update"
@@ -71,12 +72,22 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         // targetSdk 35 起系统强制 edge-to-edge：状态栏/导航栏颜色 API 失效，
-        // 根布局背景会自动铺到系统栏后面。这里给根补上系统栏 insets padding，
-        // 避免顶部标题、底部内容被系统栏遮挡；低版本系统仍走 statusBarColor，行为不变。
+        // 根布局背景会自动铺到系统栏后面。这里给根补上系统栏与键盘 insets padding，
+        // 避免顶部标题、底部内容或输入框被系统栏/软键盘遮挡。
         if (Build.VERSION.SDK_INT >= 35) {
+            val padL = binding.root.paddingLeft
+            val padT = binding.root.paddingTop
+            val padR = binding.root.paddingRight
+            val padB = binding.root.paddingBottom
             ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
                 val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-                v.setPadding(v.paddingLeft, bars.top, v.paddingRight, v.paddingBottom)
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                v.setPadding(
+                    padL + bars.left,
+                    padT + bars.top,
+                    padR + bars.right,
+                    padB + maxOf(bars.bottom, ime.bottom)
+                )
                 insets
             }
         }
@@ -120,9 +131,12 @@ class MainActivity : AppCompatActivity() {
             Updater.mockLatest()?.let { Updater.startDownload(this, it) }
         }
         // 首次启动先把词库部署好，避免第一次打字等太久
-        RimeEngine.prepareAsync(this) { ok ->
+        val selfRef = WeakReference(this)
+        RimeEngine.prepareAsync(applicationContext) { ok ->
             Diag.d("rime prepare ok=$ok schema=${RimeEngine.currentSchema()}")
-            if (BuildConfig.DEBUG) selfTestRime()
+            val activity = selfRef.get() ?: return@prepareAsync
+            if (activity.isFinishing || activity.isDestroyed) return@prepareAsync
+            if (BuildConfig.DEBUG) activity.selfTestRime()
         }
     }
 
@@ -245,7 +259,6 @@ class MainActivity : AppCompatActivity() {
     private fun applyStatus(imeOn: Boolean, accOn: Boolean) {
         binding.imeState.text = getString(if (imeOn) R.string.ime_status_on else R.string.ime_status_off)
         binding.btnIme.text = getString(if (imeOn) R.string.ime_action_switch else R.string.ime_action_on)
-        binding.btnIme.setOnClickListener { onImeAction() }
 
         binding.accState.text = getString(if (accOn) R.string.acc_status_on else R.string.acc_status_off)
         binding.btnAcc.text = getString(if (accOn) R.string.acc_action_manage else R.string.acc_action_on)
@@ -313,7 +326,6 @@ class MainActivity : AppCompatActivity() {
         if (checkingUpdate) return
         if (Updater.manifestUrl().isEmpty()) return
         if (System.currentTimeMillis() - Prefs.updateLastCheck < Updater.AUTO_CHECK_INTERVAL_MS) return
-        Prefs.updateLastCheck = System.currentTimeMillis()
         checkingUpdate = true
         scope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -321,9 +333,10 @@ class MainActivity : AppCompatActivity() {
                     .onFailure { Diag.d("update check failed: ${it.message}") }
             }
             checkingUpdate = false
+            if (result.isSuccess) Prefs.updateLastCheck = System.currentTimeMillis()
             val info = result.getOrNull() ?: return@launch
             Updater.cachedLatest = info
-            if (info.displayName == Prefs.updateSkippedVersion) return@launch
+            if (!info.force && info.displayName == Prefs.updateSkippedVersion) return@launch
             if (isFinishing || isDestroyed) return@launch
             UpdatePrompt.show(this@MainActivity, info)
         }
@@ -445,7 +458,7 @@ class MainActivity : AppCompatActivity() {
         }
         val parts = ArrayList<String>()
         cached?.userName?.let { parts.add("@$it") }
-        cached?.balanceText?.let { parts.add("$it") }
+        cached?.balanceText?.let { parts.add(it) }
         cached?.note?.let { parts.add(it) }
         parts.add(getString(R.string.account_calls_value, calls))
         if (parts.size == 1) parts.add(0, provider.model)

@@ -21,11 +21,17 @@ import com.aiime.keyboard.data.Prefs
  */
 object KeyFeedback {
 
+    private val lock = Any()
     private var soundPool: SoundPool? = null
     private val samples = mutableMapOf<String, Int>()
     private val loaded = mutableSetOf<String>()
+    private val idBySample = mutableMapOf<Int, String>()
+    private val failed = mutableSetOf<String>()
     private var vibrator: Vibrator? = null
-    private var initialized = false
+    private var soundInitialized = false
+    private var vibratorInitialized = false
+    private var hasVibratorCached = false
+    private var hasAmplitudeControlCached = false
     private var lastSoundAt = 0L
     private val rng = java.util.Random()
 
@@ -36,83 +42,102 @@ object KeyFeedback {
      */
     private class Deferred(val styleId: String, val volume: Float, val rate: Float, val at: Long)
 
+    @Volatile
     private var deferred: Deferred? = null
-    private val failed = mutableSetOf<String>()
     private var readyLogged = false
 
     /**
      * 预加载：让输入法服务在键盘还没弹出来时就把采样丢进解码队列。
      * 不预热的话第一次按键只负责触发 init，自己听不到声（onLoadComplete 还没回来）。
+     * 按键音关闭时跳过 SoundPool 初始化，节省内存与解码线程。
      */
     fun warmUp(context: Context) {
-        init(context)
+        ensureVibrator(context)
+        if (Prefs.keySoundEnabled) ensureSoundPool(context)
+    }
+
+    private fun ensureVibrator(context: Context) {
+        synchronized(lock) {
+            if (vibratorInitialized) return
+            vibratorInitialized = true
+            val app = context.applicationContext ?: context
+            runCatching {
+                val v = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    (app.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                        ?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    app.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                vibrator = v
+                hasVibratorCached = v?.hasVibrator() == true
+                hasAmplitudeControlCached = hasVibratorCached && v?.hasAmplitudeControl() == true
+            }
+        }
     }
 
     /** 声音满音量对应的音效资源自身幅度已经压过，这里只做 0..1 的线性刻度 */
-    private fun init(context: Context) {
-        if (initialized) return
-        initialized = true
-        val app = context.applicationContext
-        val startedAt = System.currentTimeMillis()
+    private fun ensureSoundPool(context: Context) {
+        synchronized(lock) {
+            if (soundInitialized) return
+            soundInitialized = true
+            val app = context.applicationContext ?: context
+            val startedAt = System.currentTimeMillis()
 
-        runCatching {
-            val pool = SoundPool.Builder()
-                .setMaxStreams(4)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                )
-                .build()
-            val idBySample = mutableMapOf<Int, String>()
-            pool.setOnLoadCompleteListener { _, sampleId, status ->
-                val id = idBySample.remove(sampleId) ?: return@setOnLoadCompleteListener
-                if (status != 0) {
-                    failed.add(id)
-                    Diag.e("keysound load failed id=$id status=$status")
-                    return@setOnLoadCompleteListener
+            runCatching {
+                val pool = SoundPool.Builder()
+                    .setMaxStreams(4)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .build()
+                pool.setOnLoadCompleteListener { _, sampleId, status ->
+                    onSampleLoaded(pool, sampleId, status, startedAt)
                 }
-                loaded.add(id)
-                if (!readyLogged && loaded.size + failed.size >= KeySounds.ALL.size) {
-                    readyLogged = true
-                    Diag.d("keysound ready ${loaded.size} in ${System.currentTimeMillis() - startedAt}ms")
+                KeySounds.ALL.forEach { sound ->
+                    val sampleId = pool.load(app, sound.rawRes, 1)
+                    if (sampleId == 0) {
+                        // load 直接返回 0 表示这次没排上，onLoadComplete 也不会来
+                        failed.add(sound.id)
+                        return@forEach
+                    }
+                    samples[sound.id] = sampleId
+                    idBySample[sampleId] = sound.id
                 }
-                replayDeferred(pool, id)
-            }
-            KeySounds.ALL.forEach { sound ->
-                val sampleId = pool.load(app, sound.rawRes, 1)
-                if (sampleId == 0) {
-                    // load 直接返回 0 表示这次没排上，onLoadComplete 也不会来
-                    failed.add(sound.id)
-                    return@forEach
-                }
-                samples[sound.id] = sampleId
-                idBySample[sampleId] = sound.id
-            }
-            soundPool = pool
-        }
-
-        runCatching {
-            vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (app.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
-                    ?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                app.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                soundPool = pool
             }
         }
+    }
+
+    private fun onSampleLoaded(pool: SoundPool, sampleId: Int, status: Int, startedAt: Long) {
+        val shouldReplay = synchronized(lock) {
+            val id = idBySample.remove(sampleId) ?: return@synchronized false
+            if (status != 0) {
+                failed.add(id)
+                Diag.e("keysound load failed id=$id status=$status")
+                return@synchronized false
+            }
+            loaded.add(id)
+            if (!readyLogged && loaded.size + failed.size >= KeySounds.ALL.size) {
+                readyLogged = true
+                Diag.d("keysound ready ${loaded.size} in ${System.currentTimeMillis() - startedAt}ms")
+            }
+            true
+        }
+        if (shouldReplay) replayDeferred(pool)
     }
 
     /** 设备是否有振动马达；没有的话设置页里那条滑条怎么拖都不会有感觉。 */
     fun hasVibrator(context: Context): Boolean {
-        init(context)
-        return runCatching { vibrator?.hasVibrator() == true }.getOrDefault(false)
+        ensureVibrator(context)
+        return hasVibratorCached
     }
 
     /** 整键反馈：按用户设置决定响不响、抖不抖。 */
     fun tap(context: Context) {
-        init(context)
         if (Prefs.keySoundEnabled) playSound(context)
         if (Prefs.keyHapticEnabled) vibrate(context)
     }
@@ -133,53 +158,61 @@ object KeyFeedback {
     }
 
     private fun emit(context: Context, styleId: String) {
-        init(context)
+        ensureSoundPool(context)
         val sound = KeySounds.find(styleId)
         val id = sound.id
-        if (failed.contains(id)) return
-        val pool = soundPool ?: return
-        val sample = samples[id] ?: return
         var volume = Prefs.keySoundVolume / 100f
         if (volume <= 0f) return
-        // 拖设置里的滑条会连续回调，40ms 内不重复播，避免叠成一片噪音
-        val now = System.currentTimeMillis()
-        if (now - lastSoundAt < 40) return
-        lastSoundAt = now
-        // 打字机每个字锤的落点、力度都不一样，音高和音量都跟着抖一点，
-        // 否则同一个采样反复触发会露出「鼓机」味。其余音色保持原样。
+        val pool: SoundPool
+        val sample: Int
         var rate = 1f
-        if (id == KeySounds.TYPEWRITER) {
-            rate = 0.94f + rng.nextFloat() * 0.12f
-            volume *= 0.90f + rng.nextFloat() * 0.10f
-        }
-        if (!loaded.contains(id)) {
-            // 冷启动时采样还在解码：记下这一次，onLoadComplete 到了立刻补播，
-            // 否则「切到轻语后的第一个键没声、第二个才有」。
-            deferred = Deferred(id, volume, rate, now)
-            return
+        synchronized(lock) {
+            if (failed.contains(id)) return
+            pool = soundPool ?: return
+            sample = samples[id] ?: return
+            // 拖设置里的滑条会连续回调，40ms 内不重复播，避免叠成一片噪音
+            val now = System.currentTimeMillis()
+            if (now - lastSoundAt < 40) return
+            lastSoundAt = now
+            // 打字机每个字锤的落点、力度都不一样，音高和音量都跟着抖一点，
+            // 否则同一个采样反复触发会露出「鼓机」味。其余音色保持原样。
+            if (id == KeySounds.TYPEWRITER) {
+                rate = 0.94f + rng.nextFloat() * 0.12f
+                volume *= 0.90f + rng.nextFloat() * 0.10f
+            }
+            if (!loaded.contains(id)) {
+                // 冷启动时采样还在解码：记下这一次，onLoadComplete 到了立刻补播，
+                // 否则「切到轻语后的第一个键没声、第二个才有」。
+                deferred = Deferred(id, volume, rate, now)
+                return
+            }
         }
         runCatching { pool.play(sample, volume, volume, 1, 0, rate) }
     }
 
     /** 采样解码完成：如果刚才正好有一次没播出去的按键，补上（太旧的不补，免得延迟错位）。 */
-    private fun replayDeferred(pool: SoundPool, id: String) {
+    private fun replayDeferred(pool: SoundPool) {
         val d = deferred ?: return
-        if (d.styleId != id) return
-        deferred = null
-        if (System.currentTimeMillis() - d.at > 500L) return
-        val sample = samples[id] ?: return
+        val sample: Int
+        synchronized(lock) {
+            if (!loaded.contains(d.styleId)) return
+            if (deferred !== d) return
+            deferred = null
+            if (System.currentTimeMillis() - d.at > 500L) return
+            sample = samples[d.styleId] ?: return
+        }
         runCatching { pool.play(sample, d.volume, d.volume, 1, 0, d.rate) }
     }
 
     fun vibrate(context: Context) {
-        init(context)
+        ensureVibrator(context)
         val v = vibrator ?: return
-        if (!v.hasVibrator()) return
+        if (!hasVibratorCached) return
         val strength = Prefs.keyHapticStrength.coerceIn(0, 100)
         // 时长 8..25ms、振幅 1..255：不支持振幅控制的设备只能靠时长表现出差别
         val duration = 8L + (strength * 17L / 100L)
         runCatching {
-            if (v.hasAmplitudeControl()) {
+            if (hasAmplitudeControlCached) {
                 val amplitude = (strength * 255 / 100).coerceIn(1, 255)
                 v.vibrate(VibrationEffect.createOneShot(duration, amplitude))
             } else {

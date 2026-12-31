@@ -103,7 +103,14 @@ class ChipPool(
         // 冷路径（重试 / 纠错提示）塞进去的是一次性 View，先清掉非池成员
         for (i in row.childCount - 1 downTo 0) {
             val child = row.getChildAt(i)
-            if (views.none { it === child }) row.removeViewAt(i)
+            var inPool = false
+            for (j in 0 until views.size) {
+                if (views[j] === child) {
+                    inPool = true
+                    break
+                }
+            }
+            if (!inPool) row.removeViewAt(i)
         }
         // 池子里的 View 要挂到本行：不是本行的先从旧容器摘下来
         //（一个 View 只能有一个父容器，直接 addView 会抛 "already has a parent"）

@@ -29,8 +29,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * 版本自动更新，数据源是 Gitee / GitHub 的发行版（Release）。
@@ -51,7 +53,7 @@ object Updater {
         return Info(
             versionCode = Int.MAX_VALUE,
             versionName = "9.9.9",
-            apkUrl = "http://127.0.0.1/update.apk",
+            apkUrl = "https://127.0.0.1/update.apk",
             changelog = "新增按键声音效；修复状态栏图标;\n优化启动速度：版本号已带序号不会重复编号",
             force = false,
             sizeBytes = 12L * 1024 * 1024,
@@ -106,12 +108,22 @@ object Updater {
      */
     const val AUTO_CHECK_INTERVAL_MS = 12L * 60 * 60 * 1000
 
-    /** 支持多个源，用 ; 或 , 分隔，按顺序尝试。 */
+    /** 仅允许 https:// 且带合法 host 的 URL（拒绝 http://、file:// 等非安全协议）。 */
+    internal fun isHttpsUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+        return runCatching {
+            val uri = URI(trimmed)
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+        }.getOrDefault(false)
+    }
+
+    /** 支持多个源，用 ; 或 , 分隔，按顺序尝试（仅保留 https://）。 */
     fun manifestUrls(): List<String> =
         BuildConfig.UPDATE_MANIFEST_URL
             .split(';', ',', ' ', '\n')
             .map { it.trim() }
-            .filter { it.startsWith("http://") || it.startsWith("https://") }
+            .filter { isHttpsUrl(it) }
 
     /** 兼容旧调用方：只关心「有没有配置源」时用这个。 */
     fun manifestUrl(): String = manifestUrls().firstOrNull() ?: ""
@@ -229,11 +241,17 @@ object Updater {
     private fun normalize(raw: String): String =
         raw.trim().removePrefix("v").removePrefix("V").trim()
 
-    /** 相对路径按清单所在目录补全。 */
+    /** 相对路径按清单所在目录补全，且仅允许 https:// 地址。 */
     private fun absolute(link: String, baseUrl: String): String {
-        if (link.startsWith("http://") || link.startsWith("https://")) return link
-        val base = baseUrl.substringBeforeLast('/', "")
-        return if (base.isEmpty()) link else "$base/${link.removePrefix("/")}"
+        val trimmed = link.trim()
+        val resolved = if (trimmed.contains("://")) {
+            trimmed
+        } else {
+            val base = baseUrl.substringBeforeLast('/', "")
+            if (base.isEmpty()) trimmed else "$base/${trimmed.removePrefix("/")}"
+        }
+        if (!isHttpsUrl(resolved)) throw IOException("仅支持 HTTPS 下载地址")
+        return resolved
     }
 
     /** 1.10.0 > 1.9.9，逐段数字比较，非数字段按 0 处理。 */
@@ -311,23 +329,30 @@ object Updater {
     /** 应用级作用域：看门狗不能绑在 Activity 上，用户切后台时还要继续盯着。 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    /** 避免轮询与系统广播同时进入同一个 APK 的校验与安装流程。 */
+    private val handlingLock = Any()
+    private var handlingPath: String? = null
+
     /**
-     * 开始（或接上）一次后台下载，返回系统下载器的任务 id。
+     * 开始（或接上）一次后台下载，返回系统下载器的任务 id（URL 非法或入队失败返回 -1）。
      *
      * 已经在下同一个包就直接接着看，不会重复入队。
      */
     fun startDownload(context: Context, info: Info): Long {
+        if (!isHttpsUrl(info.apkUrl)) {
+            Diag.e("update: reject non-https download url")
+            return -1L
+        }
         val app = context.applicationContext
         val old = Prefs.updateDownloadId
-        if (old >= 0) {
-            val st = queryDownload(app, old)
-            if (st != null && !st.done && !st.failed) {
-                watch(app)
-                return old
-            }
+        if (old >= 0 && (watcher?.isActive == true || _progress.value?.let { it.id == old && it.running } == true)) {
+            watch(app)
+            return old
         }
-        val id = enqueueDownload(app, info)
-        watch(app)
+        val id = runCatching { enqueueDownload(app, info) }
+            .onFailure { Diag.e("update: enqueue download failed ${it.message}") }
+            .getOrDefault(-1L)
+        if (id >= 0) watch(app)
         return id
     }
 
@@ -338,11 +363,14 @@ object Updater {
      * 断网重连都不影响进度；自带断点续传、失败重试、通知栏进度。
      */
     private fun enqueueDownload(context: Context, info: Info): Long {
+        if (!isHttpsUrl(info.apkUrl)) throw IOException("仅支持 HTTPS 下载地址")
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         val name = apkName(info)
-        // 目标目录：<external-files>/update/，FileProvider 已授权这个路径
-        val dir = context.getExternalFilesDir(DOWNLOAD_DIR) ?: File(context.filesDir, DOWNLOAD_DIR)
+        // 系统下载器只能写入外部私有目录：<external-files>/update/，FileProvider 已授权
+        val dir = context.getExternalFilesDir(DOWNLOAD_DIR)
+            ?: throw IOException("外部存储不可用，无法使用系统下载器")
         dir.mkdirs()
+        val target = resolveSafeFile(dir, name) ?: throw IOException("安装包文件名非法")
         // 清掉上一版的包：既省空间，也避免系统下载器因同名而另起一个带后缀的文件
         dir.listFiles()?.forEach {
             if (it.name.startsWith("aiime-") && it.name.endsWith(".apk")) it.delete()
@@ -352,22 +380,17 @@ object Updater {
             setTitle("轻语输入法 ${info.displayName}")
             setDescription("正在下载新版本")
             // 下载中显示系统进度条，完成后保留一条系统通知。
-            // 这条系统通知不依赖 POST_NOTIFICATIONS 权限——用户没授权我们自己的通知时，
-            // 至少还有它提醒「包下完了」，点进去进系统下载列表，回 App 会弹安装确认。
             setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             setAllowedOverMetered(true)
             setAllowedOverRoaming(true)
-            setDestinationInExternalFilesDir(context, DOWNLOAD_DIR, name)
+            setDestinationInExternalFilesDir(context, DOWNLOAD_DIR, target.name)
             // Gitee 附件会校验 Referer / UA，缺了容易 403
             addRequestHeader("User-Agent", "AiIme/${BuildConfig.VERSION_NAME} (Android)")
             refererOf(info.apkUrl)?.let { addRequestHeader("Referer", it) }
         }
         val id = dm.enqueue(req)
-        Prefs.updateDownloadId = id
-        Prefs.updateDownloadUrl = info.apkUrl
-        Prefs.updateDownloadVersion = info.displayName
-        Prefs.updateDownloadSha = info.sha256
-        Prefs.updateDownloadSize = info.sizeBytes
+        Prefs.setUpdateDownloadState(id, info.apkUrl, info.displayName, info.sha256, info.sizeBytes)
+        _progress.value = DownloadState(id, DownloadManager.STATUS_PENDING, 0L, info.sizeBytes, 0, null)
         Diag.d("update: enqueue system download id=$id host=${hostOf(info.apkUrl)}")
         return id
     }
@@ -405,20 +428,15 @@ object Updater {
                 dm.remove(id)
             }
         }
-        Prefs.updateDownloadId = -1
-        Prefs.updateDownloadSha = ""
-        Prefs.updateDownloadUrl = ""
+        Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = true)
     }
 
     /**
-     * 看门狗：轮询系统下载器，下载完了自动校验签名、落待安装记录、按前台/后台分别处理。
-     *
-     * 看门狗跟 App 进程同生死——进程被系统杀了下载照样继续（它在 system 进程里），
-     * 下次启动用 resumeBackground 接上。
+     * 看门狗：在 IO 线程轮询系统下载器，下载完了自动校验签名、落待安装记录、按前台/后台分别处理。
      */
     fun watch(context: Context) {
         if (watcher?.isActive == true) return
-        watcher = scope.launch {
+        watcher = scope.launch(Dispatchers.IO) {
             val app = context.applicationContext
             while (isActive) {
                 val id = Prefs.updateDownloadId
@@ -430,9 +448,15 @@ object Updater {
                     val apk = completedApk(app)
                     if (apk != null) {
                         Diag.d("update: task record gone but apk complete ${apk.name}")
-                        onDownloadDone(app, DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk))
+                        onDownloadDone(
+                            app,
+                            DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk),
+                            alreadyVerified = false,
+                            signerVerified = true
+                        )
                     } else {
-                        Prefs.updateDownloadId = -1
+                        Prefs.clearUpdateDownloadState(clearUrl = false, clearSha = false)
+                        _progress.value = DownloadState(id, DownloadManager.STATUS_FAILED, 0L, 0L, DownloadManager.ERROR_UNKNOWN, null)
                         Diag.d("update: task record gone and no apk")
                     }
                     break
@@ -453,97 +477,96 @@ object Updater {
 
     /**
      * 用落地的文件判断这次下载是不是真的完成了。
-     *
-     * 背景：Android 14+ 的系统下载器在下载完成后会把任务记录删掉，
-     * 这时 queryDownload() 返回 null，但 apk 其实已经躺在私有目录里了。
-     * 广播和轮询都必须走这里兜底，否则会出现「包下完了 App 却不知道」。
+     * 只接受与当前期望版本号精确匹配（经路径消毒）的文件，绝不回退到目录里任意其他 APK。
      */
     private fun completedApk(context: Context): File? {
-        val dir = context.getExternalFilesDir(DOWNLOAD_DIR) ?: File(context.filesDir, DOWNLOAD_DIR)
-        val name = Prefs.updateDownloadVersion.takeIf { it.isNotBlank() }?.let { "aiime-$it.apk" }
-        val candidates = dir.listFiles()?.filter { f ->
-            f.isFile && f.name.startsWith("aiime-") && f.name.endsWith(".apk") && f.length() > 0
-        } ?: return null
-        // 认准对应版本的文件，避免把别的版本的残留包当成这次下完了
-        val picked = name?.let { n -> candidates.firstOrNull { it.name == n } }
-            ?: candidates.firstOrNull()
-            ?: return null
+        val version = Prefs.updateDownloadVersion.trim()
+        if (version.isBlank()) return null
+        val dir = context.getExternalFilesDir(DOWNLOAD_DIR) ?: return null
+        val picked = resolveSafeFile(dir, apkNameForVersion(version)) ?: return null
+        if (!picked.isFile || picked.length() <= 0) return null
         // 服务器给了大小就挡住明显没下完的半截包；发行版里的 size 偶尔有误差，留 5% 余量。
-        // 真正的完整性判断靠下面的签名校验——半截包签名一定解析失败。
         val expected = Prefs.updateDownloadSize
         if (expected > 0 && picked.length() < expected * 0.95) return null
-        // 签名兜底校验：半截包签名解析一定失败
         if (!verifySigner(context, picked)) return null
         return picked
     }
 
-    /**
-     * 系统下载器广播「下载完成」。
-     *
-     * 这条路径才是「后台下载」真正靠得住的那条：轮询协程在 App 进后台后
-     * 会被系统冻结（Flyme 的后台策略），收不到完成事件；
-     * 而静态广播接收器能被系统唤醒进程。
-     */
+    /** 系统下载器广播「下载完成」（兼容旧调用）。 */
     fun onSystemDownloadComplete(context: Context, id: Long) {
+        onSystemDownloadCompleteAsync(context, id) {}
+    }
+
+    /** 供 BroadcastReceiver 配合 goAsync() 使用：全部异步 IO 与校验完成后再回调 [onFinished]。 */
+    internal fun onSystemDownloadCompleteAsync(context: Context, id: Long, onFinished: () -> Unit) {
         val app = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            try {
+                handleSystemDownloadComplete(app, id)
+            } finally {
+                onFinished()
+            }
+        }
+    }
+
+    private suspend fun handleSystemDownloadComplete(app: Context, id: Long) {
         val st = queryDownload(app, id)
         Diag.d("update: system download complete id=$id status=${st?.status}")
         if (st != null && st.done && st.file != null) {
-            scope.launch { onDownloadDone(app, st) }
+            onDownloadDone(app, st)
             return
         }
-        // 任务记录被系统删了 / 广播来得比查询早：直接看文件
+        // 任务记录被系统删了 / 广播来得比查询早：直接按精确版本号检查文件
         val apk = completedApk(app)
         if (apk != null) {
-            scope.launch {
-                onDownloadDone(app, DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk))
-            }
+            onDownloadDone(
+                app,
+                DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk),
+                alreadyVerified = false,
+                signerVerified = true
+            )
         } else {
             Diag.d("update: complete broadcast but no valid apk on disk")
         }
     }
 
-    /** App 启动 / 回到前台时调用：接上没下完的任务，并把已下好的包交给安装流程。
-     *
-     * 任务 id 丢了也不怕：系统下载器里的记录才是真相，按地址反查一次就能找回来。
-     */
+    /** App 启动 / 回到前台时调用：在后台 IO 线程恢复待安装包并接上未完成的系统下载任务。 */
     fun resumeBackground(context: Context) {
         val app = context.applicationContext
-        restorePending(app)
-        var id = Prefs.updateDownloadId
-        if (id < 0) {
-            id = findSystemDownload(app, Prefs.updateDownloadUrl) ?: -1L
-            if (id >= 0) {
-                Prefs.updateDownloadId = id
-                Diag.d("update: recover download id=$id from system downloader")
-            }
-        }
-        if (id < 0) return
-        val st = queryDownload(app, id)
-        if (st == null || st.failed) {
-            // 任务记录被删了不代表没下完：先看文件，尤其是从后台被叫回前台时
-            val apk = if (st == null) completedApk(app) else null
-            if (apk != null) {
-                Diag.d("update: resume found completed apk ${apk.name}")
-                scope.launch {
-                    onDownloadDone(app, DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk))
+        scope.launch(Dispatchers.IO) {
+            restorePending(app)
+            var id = Prefs.updateDownloadId
+            if (id < 0) {
+                id = findSystemDownload(app, Prefs.updateDownloadUrl) ?: -1L
+                if (id >= 0) {
+                    Prefs.updateDownloadId = id
+                    Diag.d("update: recover download id=$id from system downloader")
                 }
-            } else {
-                Prefs.updateDownloadId = -1
             }
-            return
+            if (id < 0) return@launch
+            val st = queryDownload(app, id)
+            if (st == null || st.failed) {
+                val apk = if (st == null) completedApk(app) else null
+                if (apk != null) {
+                    Diag.d("update: resume found completed apk ${apk.name}")
+                    onDownloadDone(
+                        app,
+                        DownloadState(id, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk),
+                        alreadyVerified = false,
+                        signerVerified = true
+                    )
+                } else {
+                    Prefs.clearUpdateDownloadState(clearUrl = false, clearSha = false)
+                }
+                return@launch
+            }
+            watch(app)
         }
-        watch(app)
     }
 
-    /**
-     * 按地址到系统下载器里反查自己排的任务。
-     *
-     * 场景：任务 id 还没落盘进程就被杀了，但系统下载器还在下。
-     * 这时把任务捞回来，App 才知道「还有一包在下 / 已经下好了」。
-     */
+    /** 按精确地址到系统下载器里反查自己排的任务。 */
     private fun findSystemDownload(context: Context, url: String): Long? {
-        if (url.isBlank()) return null
+        if (url.isBlank() || !isHttpsUrl(url)) return null
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         return try {
             dm.query(DownloadManager.Query()).use { c ->
@@ -552,7 +575,7 @@ object Updater {
                 var found: Long? = null
                 while (c.moveToNext()) {
                     val u = c.getString(uriIdx) ?: continue
-                    if (!u.startsWith(url)) continue
+                    if (u != url) continue
                     found = c.getLong(idIdx)
                 }
                 found
@@ -563,12 +586,19 @@ object Updater {
         }
     }
 
-    /** 从磁盘记录恢复「待安装的包」（进程被杀过也能续上）。 */
+    /** 从磁盘记录恢复「待安装的包」（进程被杀过也能续上，且必须重新校验目录与签名）。 */
     fun restorePending(context: Context) {
         val path = Prefs.updatePendingApk
         if (path.isBlank()) return
         val f = File(path)
-        if (!f.exists() || f.length() <= 0) {
+        if (!f.exists() || f.length() <= 0 || !isInUpdateDir(context, f)) {
+            pendingApk = null
+            Prefs.updatePendingApk = ""
+            return
+        }
+        if (!verifySigner(context, f)) {
+            f.delete()
+            pendingApk = null
             Prefs.updatePendingApk = ""
             return
         }
@@ -576,8 +606,12 @@ object Updater {
     }
 
     /** 下载完成：校验 → 落待安装 → 前台就直接装，后台就发通知。 */
-    private suspend fun onDownloadDone(context: Context, st: DownloadState) {
-        Prefs.updateDownloadId = -1
+    private suspend fun onDownloadDone(
+        context: Context,
+        st: DownloadState,
+        alreadyVerified: Boolean = false,
+        signerVerified: Boolean = false
+    ) {
         val file = st.file
         if (file == null) {
             onDownloadFailed(
@@ -586,40 +620,52 @@ object Updater {
             )
             return
         }
-        // 轮询和系统广播可能同时到达，同一个包只处理一次
-        if (pendingApk?.absolutePath == file.absolutePath) {
-            Diag.d("update: package already handled ${file.name}")
-            return
+        val path = file.absolutePath
+        synchronized(handlingLock) {
+            if (pendingApk?.absolutePath == path || handlingPath == path) {
+                Diag.d("update: package already handled ${file.name}")
+                return
+            }
+            handlingPath = path
         }
-        // 签名必须与已装应用一致，否则拒绝安装
-        if (!verifySigner(context, file)) {
-            file.delete()
-            onDownloadFailed(
-                context,
-                DownloadState(st.id, DownloadManager.STATUS_FAILED, st.downloaded, st.total, DownloadManager.ERROR_FILE_ERROR, null)
-            )
-            return
-        }
-        val sha = Prefs.updateDownloadSha
-        if (sha.isNotBlank() && !sha256(file).equals(sha, ignoreCase = true)) {
-            file.delete()
-            onDownloadFailed(
-                context,
-                DownloadState(st.id, DownloadManager.STATUS_FAILED, st.downloaded, st.total, DownloadManager.ERROR_FILE_ERROR, null)
-            )
-            return
-        }
-        pendingApk = file
-        Prefs.updatePendingApk = file.absolutePath
-        // 地址指针清掉：这份包已经认领过了，别让恢复逻辑再把它翻出来重复安装
-        Prefs.updateDownloadUrl = ""
-        Diag.d("update: background download done ${file.absolutePath} ${file.length()} bytes")
+        try {
+            if (!alreadyVerified) {
+                // 签名必须与已装应用一致，否则删除并直接报校验失败（不能触发重下同一坏包）
+                if (!signerVerified && !verifySigner(context, file)) {
+                    file.delete()
+                    Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = true)
+                    _progress.value = DownloadState(
+                        st.id, DownloadManager.STATUS_FAILED, st.downloaded, st.total, DownloadManager.ERROR_FILE_ERROR, null
+                    )
+                    reportFailure(context, "安装包签名与当前版本不一致，已阻止安装")
+                    return
+                }
+                val sha = Prefs.updateDownloadSha
+                if (sha.isNotBlank() && !sha256(file).equals(sha, ignoreCase = true)) {
+                    file.delete()
+                    Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = true)
+                    _progress.value = DownloadState(
+                        st.id, DownloadManager.STATUS_FAILED, st.downloaded, st.total, DownloadManager.ERROR_FILE_ERROR, null
+                    )
+                    reportFailure(context, "安装包校验失败，请重试")
+                    return
+                }
+            }
+            pendingApk = file
+            Prefs.setUpdateReady(path)
+            _progress.value = DownloadState(st.id, DownloadManager.STATUS_SUCCESSFUL, file.length(), file.length(), 0, file)
+            Diag.d("update: background download done $path ${file.length()} bytes")
 
-        val activity = Foreground.current
-        if (activity is androidx.appcompat.app.AppCompatActivity && !activity.isFinishing && !activity.isDestroyed) {
-            withContext(Dispatchers.Main) { UpdatePrompt.installNow(activity, file) }
-        } else {
-            UpdateNotifier.notifyReady(context, Prefs.updateDownloadVersion)
+            val activity = Foreground.current
+            if (activity is androidx.appcompat.app.AppCompatActivity && !activity.isFinishing && !activity.isDestroyed) {
+                withContext(Dispatchers.Main) { UpdatePrompt.installNow(activity, file) }
+            } else {
+                UpdateNotifier.notifyReady(context, Prefs.updateDownloadVersion)
+            }
+        } finally {
+            synchronized(handlingLock) {
+                if (handlingPath == path) handlingPath = null
+            }
         }
     }
 
@@ -627,7 +673,7 @@ object Updater {
      * 下载失败。
      *
      * 有一类失败是「文件写不进去」（个别 ROM 的系统下载器进不了应用私有目录），
-     * 这时退回 App 自己直连下载，功能不倒退。
+     * 这时退回 App 自己直连下载到内部存储，功能不倒退。
      */
     private suspend fun onDownloadFailed(context: Context, st: DownloadState) {
         val reason = st.reason
@@ -636,34 +682,46 @@ object Updater {
             reason == DownloadManager.ERROR_CANNOT_RESUME
         if (fileError) {
             Diag.e("update: system download file error ($reason), fallback to in-app download")
-            fallbackDownload(context)
+            fallbackDownload(context, st.id)
             return
         }
-        Prefs.updateDownloadId = -1
-        Prefs.updateDownloadUrl = ""
+        Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = false)
+        _progress.value = st
         Diag.e("update: download failed reason=$reason")
+        reportFailure(context, "下载失败（系统返回 $reason），请检查网络后重试")
+    }
+
+    private suspend fun reportFailure(context: Context, message: String) {
         val activity = Foreground.current
         if (activity is androidx.appcompat.app.AppCompatActivity && !activity.isFinishing && !activity.isDestroyed) {
             withContext(Dispatchers.Main) {
-                UpdatePrompt.showError(activity, "下载失败（系统返回 $reason），请检查网络后重试")
+                UpdatePrompt.showError(activity, message)
             }
         } else {
             UpdateNotifier.notifyFailed(context)
         }
     }
 
-    /** 兜底：系统下载器写不了文件时，用 App 内直连下载（仍是后台线程，不阻塞界面）。 */
-    private fun fallbackDownload(context: Context) {
+    /** 兜底：系统下载器写不了文件时，用 App 内直连下载到内部 filesDir/update/。 */
+    private fun fallbackDownload(context: Context, taskId: Long) {
         val info = cachedLatest ?: run {
-            Prefs.updateDownloadId = -1
+            Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = false)
+            _progress.value = DownloadState(taskId, DownloadManager.STATUS_FAILED, 0L, 0L, DownloadManager.ERROR_UNKNOWN, null)
+            scope.launch { reportFailure(context, "下载失败，请重试") }
             return
         }
-        Prefs.updateDownloadId = -1
+        if (!isHttpsUrl(info.apkUrl)) {
+            Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = false)
+            _progress.value = DownloadState(taskId, DownloadManager.STATUS_FAILED, 0L, 0L, DownloadManager.ERROR_UNKNOWN, null)
+            scope.launch { reportFailure(context, "仅支持 HTTPS 下载地址") }
+            return
+        }
+        Prefs.clearUpdateDownloadState(clearUrl = false, clearSha = false)
         scope.launch(Dispatchers.IO) {
             try {
-                val apk = download(context, info) { percent, done, total ->
+                val apk = download(context, info) { _, done, total ->
                     _progress.value = DownloadState(
-                        id = -1L,
+                        id = taskId,
                         status = DownloadManager.STATUS_RUNNING,
                         downloaded = done,
                         total = total,
@@ -671,24 +729,51 @@ object Updater {
                         file = null
                     )
                 }
-                withContext(Dispatchers.Main) {
-                    onDownloadDone(context, DownloadState(-1L, DownloadManager.STATUS_SUCCESSFUL, 0L, 0L, 0, apk))
-                }
+                // download() 已经完成 sha256 与签名校验，直接进入完成流程避免重复读取
+                onDownloadDone(
+                    context,
+                    DownloadState(taskId, DownloadManager.STATUS_SUCCESSFUL, apk.length(), apk.length(), 0, apk),
+                    alreadyVerified = true
+                )
             } catch (e: Exception) {
                 Diag.e("update: fallback download failed ${e.message}")
-                withContext(Dispatchers.Main) {
-                    val activity = Foreground.current
-                    if (activity is androidx.appcompat.app.AppCompatActivity && !activity.isFinishing && !activity.isDestroyed) {
-                        UpdatePrompt.showError(activity, e.message ?: "下载失败")
-                    } else {
-                        UpdateNotifier.notifyFailed(context)
-                    }
-                }
+                Prefs.clearUpdateDownloadState(clearUrl = true, clearSha = false)
+                _progress.value = DownloadState(taskId, DownloadManager.STATUS_FAILED, 0L, 0L, DownloadManager.ERROR_UNKNOWN, null)
+                reportFailure(context, e.message ?: "下载失败")
             }
         }
     }
 
-    private fun apkName(info: Info): String = "aiime-${info.displayName}.apk"
+    /** 过滤版本号里的路径穿越、斜杠与控制字符，避免构造出目录外的文件路径。 */
+    internal fun apkName(info: Info): String = apkNameForVersion(info.displayName)
+
+    private fun apkNameForVersion(version: String): String {
+        val safe = version
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .replace(Regex("\\.{2,}"), "_")
+            .trim('.', '_', ' ')
+            .take(64)
+            .ifBlank { "update" }
+        return "aiime-$safe.apk"
+    }
+
+    private fun resolveSafeFile(dir: File, name: String): File? {
+        val dirCanon = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+        val fileCanon = runCatching { File(dirCanon, name).canonicalFile }.getOrNull() ?: return null
+        return fileCanon.takeIf { it.parentFile == dirCanon }
+    }
+
+    private fun isInUpdateDir(context: Context, file: File): Boolean {
+        val canon = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val dirs = listOfNotNull(
+            File(context.filesDir, DOWNLOAD_DIR),
+            context.getExternalFilesDir(DOWNLOAD_DIR)
+        )
+        return dirs.any { d ->
+            val dCanon = runCatching { d.canonicalFile }.getOrNull()
+            dCanon != null && canon.parentFile == dCanon
+        }
+    }
 
     private fun refererOf(url: String): String? =
         runCatching { URL(url).let { "${it.protocol}://${it.host}/" } }.getOrNull()
@@ -697,23 +782,25 @@ object Updater {
 
     // region 下载与安装
 
-    /** 下载到应用私有目录，边下边回报百分比（-1 表示服务器没给总长度）。 */
+    /** 直连下载到内部私有目录 filesDir/update/，边下边回报百分比（-1 表示服务器没给总长度）。 */
     fun download(
         context: Context,
         info: Info,
         onProgress: (percent: Int, downloaded: Long, total: Long) -> Unit
     ): File {
-        val dir = File(context.getExternalFilesDir(null) ?: context.filesDir, "update").apply { mkdirs() }
+        if (!isHttpsUrl(info.apkUrl)) throw IOException("仅支持 HTTPS 下载地址")
+        val dir = File(context.filesDir, DOWNLOAD_DIR).apply { mkdirs() }
+        val target = resolveSafeFile(dir, apkName(info)) ?: throw IOException("安装包文件名非法")
         // 清掉上一版的残留，避免占空间
-        dir.listFiles()?.forEach { if (it.name != "aiime-${info.displayName}.apk") it.delete() }
+        dir.listFiles()?.forEach { if (it.name != target.name && it.name.endsWith(".apk")) it.delete() }
 
-        val target = File(dir, apkName(info))
         val tmp = File(dir, target.name + ".part")
         if (tmp.exists()) tmp.delete()
 
         val conn = open(info.apkUrl)
         try {
             if (conn.responseCode !in 200..299) throw IOException("下载失败（HTTP ${conn.responseCode}）")
+            if (!isHttpsUrl(conn.url.toString())) throw IOException("仅支持 HTTPS 下载地址")
             val total = conn.contentLengthLong.takeIf { it > 0 } ?: info.sizeBytes
             var downloaded = 0L
             var lastPercent = -2
@@ -752,9 +839,7 @@ object Updater {
                 throw IOException("安装包校验失败，请重试")
             }
         }
-        // 终极校验：签名证书必须与已装应用一致。
-        // 指望 sha256 挡不住捣乱——哈希就写在发行版说明里，能改说明的人也能换包；
-        // 而签名没法伪造，别人重新打包的包名相同但证书不同，直接拒绝。
+        // 终极校验：即使 sha256 为空（如 GitHub Release API 兜底），签名证书也必须与已装应用一致。
         if (!verifySigner(context, target)) {
             target.delete()
             throw IOException("安装包签名与当前版本不一致，已阻止安装")
@@ -765,26 +850,39 @@ object Updater {
 
     /**
      * 下载到的 apk 是否由同一张证书签名。返回 false 说明包被替换过（或本机装的是别处来源的包）。
-     * 不写死指纹：跟当前安装的包即时比对，换签名重新发版也不会误判。
+     * API 28+ 走 GET_SIGNING_CERTIFICATES，API 26–27 回退 GET_SIGNATURES。
      */
     fun verifySigner(context: Context, apk: File): Boolean {
         if (!apk.exists() || apk.length() <= 0) return false
         val pm = context.packageManager
-        val self = runCatching {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
             @Suppress("DEPRECATION")
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
-                .signatures?.map { sha256Of(it.toByteArray()) }?.toSet()
+            PackageManager.GET_SIGNATURES
+        }
+        val self = runCatching {
+            signingCertDigests(pm.getPackageInfo(context.packageName, flags))
         }.getOrNull()
         if (self.isNullOrEmpty()) return false
         val target = runCatching {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.GET_SIGNATURES)
-                ?.signatures?.map { sha256Of(it.toByteArray()) }?.toSet()
+            signingCertDigests(pm.getPackageArchiveInfo(apk.absolutePath, flags))
         }.getOrNull()
         if (target.isNullOrEmpty()) return false
         val same = self == target
         if (!same) Diag.e("update: signer mismatch self=$self target=$target")
         return same
+    }
+
+    private fun signingCertDigests(info: android.content.pm.PackageInfo?): Set<String>? {
+        if (info == null) return null
+        val certs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            info.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        return certs?.map { sha256Of(it.toByteArray()) }?.toSet()?.takeIf { it.isNotEmpty() }
     }
 
     fun canInstall(context: Context): Boolean =
@@ -798,9 +896,15 @@ object Updater {
         }
     }
 
-    /** 拉起系统安装器；没权限时记下待装包并返回 false。 */
+    /** 拉起系统安装器；安装前始终重新校验目录与签名，没权限时记下待装包并返回 false。 */
     fun installApk(context: Context, apk: File): Boolean {
-        if (!apk.exists() || apk.length() <= 0) return false
+        if (!apk.exists() || apk.length() <= 0 || !isInUpdateDir(context, apk)) return false
+        if (!verifySigner(context, apk)) {
+            apk.delete()
+            pendingApk = null
+            Prefs.updatePendingApk = ""
+            return false
+        }
         if (!canInstall(context)) {
             pendingApk = apk
             awaitingPermission = true
@@ -822,6 +926,7 @@ object Updater {
     // endregion
 
     private fun open(url: String): HttpURLConnection {
+        if (!isHttpsUrl(url)) throw IOException("仅支持 HTTPS 连接")
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = TIMEOUT_CONNECT
         conn.readTimeout = TIMEOUT_READ
@@ -841,6 +946,7 @@ object Updater {
             conn.setRequestProperty("Accept", "application/json, text/plain, */*")
             conn.setRequestProperty("Cache-Control", "no-cache")
             val code = conn.responseCode
+            if (!isHttpsUrl(conn.url.toString())) throw IOException("仅支持 HTTPS 连接")
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             return when (code) {
@@ -874,9 +980,9 @@ object Updater {
                 digest.update(buf, 0, n)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return digest.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it) }
     }
 
     private fun sha256Of(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { String.format(Locale.ROOT, "%02x", it) }
 }

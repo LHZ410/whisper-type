@@ -2,12 +2,15 @@ package com.aiime.keyboard
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.aiime.keyboard.ai.AccountCache
 import com.aiime.keyboard.ai.AiClient
 import com.aiime.keyboard.data.Prefs
@@ -48,6 +51,24 @@ class ProviderEditActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityProviderEditBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        if (Build.VERSION.SDK_INT >= 35) {
+            val padL = binding.root.paddingLeft
+            val padT = binding.root.paddingTop
+            val padR = binding.root.paddingRight
+            val padB = binding.root.paddingBottom
+            ViewCompat.setOnApplyWindowInsetsListener(binding.root) { v, insets ->
+                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                v.setPadding(
+                    padL + bars.left,
+                    padT + bars.top,
+                    padR + bars.right,
+                    padB + maxOf(bars.bottom, ime.bottom)
+                )
+                insets
+            }
+        }
 
         existing = intent.getStringExtra(EXTRA_ID)?.let { id ->
             Prefs.providers().firstOrNull { it.id == id }

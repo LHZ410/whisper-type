@@ -28,6 +28,7 @@ class LangKeyView(context: Context) : TextView(context) {
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         strokeCap = Paint.Cap.ROUND
     }
+    private val cachedFm = Paint.FontMetrics()
 
     private fun dp(v: Float): Float = v * resources.displayMetrics.density
 
@@ -92,8 +93,8 @@ class LangKeyView(context: Context) : TextView(context) {
         glyphPaint.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         glyphPaint.color = if (active) activeColor else idleColor
         glyphPaint.alpha = if (active) 255 else 175
-        val fm = glyphPaint.fontMetrics
-        val baseline = cy - (fm.ascent + fm.descent) / 2f
+        glyphPaint.getFontMetrics(cachedFm)
+        val baseline = cy - (cachedFm.ascent + cachedFm.descent) / 2f
         canvas.drawText(text, cx, baseline, glyphPaint)
     }
 }
