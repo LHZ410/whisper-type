@@ -105,8 +105,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // 发版只改这两个数字：versionCode 必须递增，否则老版本收不到更新提示
-        versionCode = 22
-        versionName = "1.3.2-amd.2"
+        versionCode = 23
+        versionName = "1.3.2-amd.3"
         resourceConfigurations += listOf("zh", "en")
 
         // 只保留 arm64：离线语音的 sherpa-onnx so（23MB）+ ML Kit OCR so（10MB）
