@@ -6,6 +6,8 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
 import com.aiime.keyboard.Diag
 
+import java.util.concurrent.ConcurrentHashMap
+
 /**
  * 加密 SharedPreferences 工厂：优先 Keystore 加密（AES256-SIV key + AES256-GCM value）。
  *
@@ -15,8 +17,8 @@ import com.aiime.keyboard.Diag
  */
 object SecurePrefs {
 
-    @Volatile
-    private var cache = HashMap<String, SharedPreferences>()
+    private val lock = Any()
+    private val cache = ConcurrentHashMap<String, SharedPreferences>()
 
     /** Keystore 主密钥别名：创建一次后复用，避免每次都走 getOrCreate 的 Keystore 读写 */
     @Volatile
@@ -25,23 +27,26 @@ object SecurePrefs {
     /** 打开（或复用）一个加密偏好文件；加密不可用时返回 null。 */
     fun open(context: Context, name: String): SharedPreferences? {
         cache[name]?.let { return it }
-        val app = context.applicationContext
-        val result = runCatching {
-            val alias = masterKeyAlias ?: MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC).also {
-                masterKeyAlias = it
-            }
-            // 注意：security-crypto 1.0.0 的 create 参数顺序是 (fileName, masterKeyAlias, context, ...)
-            EncryptedSharedPreferences.create(
-                name,
-                alias,
-                app,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            )
-        }.onFailure { Diag.e("SecurePrefs: keystore unavailable for $name -> ${it.message}") }
-            .getOrNull()
-        if (result != null) cache[name] = result
-        return result
+        val app = context.applicationContext ?: context
+        return synchronized(lock) {
+            cache[name]?.let { return@synchronized it }
+            val result = runCatching {
+                val alias = masterKeyAlias ?: MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC).also {
+                    masterKeyAlias = it
+                }
+                // 注意：security-crypto 1.0.0 的 create 参数顺序是 (fileName, masterKeyAlias, context, ...)
+                EncryptedSharedPreferences.create(
+                    name,
+                    alias,
+                    app,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+                )
+            }.onFailure { Diag.e("SecurePrefs: keystore unavailable for $name -> ${it.message}") }
+                .getOrNull()
+            if (result != null) cache[name] = result
+            result
+        }
     }
 
     /**

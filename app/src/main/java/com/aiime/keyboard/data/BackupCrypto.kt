@@ -21,6 +21,7 @@ internal object BackupCrypto {
     private const val PBKDF2_ITERATIONS = 120_000
     private const val KEY_LEN_BITS = 256
     private const val GCM_TAG_BITS = 128
+    private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
     private const val SALT_LEN = 16
     private const val IV_LEN = 12
 
@@ -36,24 +37,38 @@ internal object BackupCrypto {
         val salt = ByteArray(SALT_LEN).also { SecureRandom().nextBytes(it) }
         val iv = ByteArray(IV_LEN).also { SecureRandom().nextBytes(it) }
         val key = deriveKey(password, salt)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-        return salt + iv + cipher.doFinal(plain)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            salt + iv + cipher.doFinal(plain)
+        } finally {
+            key.fill(0)
+        }
     }
 
     fun open(sealed: ByteArray, password: String): ByteArray {
-        require(sealed.size > SALT_LEN + IV_LEN) { "备份数据太短" }
+        require(sealed.size > SALT_LEN + IV_LEN + GCM_TAG_BYTES) { "备份数据太短" }
         val salt = sealed.copyOfRange(0, SALT_LEN)
         val iv = sealed.copyOfRange(SALT_LEN, SALT_LEN + IV_LEN)
         val ct = sealed.copyOfRange(SALT_LEN + IV_LEN, sealed.size)
         val key = deriveKey(password, salt)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
-        return cipher.doFinal(ct)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(ct)
+        } finally {
+            key.fill(0)
+        }
     }
 
     private fun deriveKey(password: String, salt: ByteArray): ByteArray {
-        val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LEN_BITS)
-        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        val chars = password.toCharArray()
+        val spec = PBEKeySpec(chars, salt, PBKDF2_ITERATIONS, KEY_LEN_BITS)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
     }
 }

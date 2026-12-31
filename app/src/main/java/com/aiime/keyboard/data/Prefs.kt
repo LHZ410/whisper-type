@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import com.aiime.keyboard.BuildConfig
 import org.json.JSONArray
+import java.lang.ref.WeakReference
 
 object Prefs {
 
@@ -31,7 +32,6 @@ object Prefs {
     const val ID_TRIAL = "trial"
 
     // Rime 相关
-    private const val KEY_SEEDED = "seeded"
     private const val KEY_CHINESE = "chinese_mode"
     private const val KEY_RECENT_SYMBOLS = "recent_symbols"
     private const val KEY_SYMBOL_GROUP = "symbol_group"
@@ -46,8 +46,6 @@ object Prefs {
     private const val KEY_SKIN_ID = "skin_id"
 
     const val THEME_AUTO = "auto"
-    const val THEME_LIGHT = "light"
-    const val THEME_DARK = "dark"
 
     val TONES = listOf("自然", "简洁", "热情", "幽默")
     val COUNTS = listOf(2, 3, 4)
@@ -57,13 +55,66 @@ object Prefs {
     const val LAYOUT_T9 = "t9"
     const val LAYOUT_T9_WUBI = "t9_wubi"
 
+    private val cacheLock = Any()
+    private var spContextRef: WeakReference<Any>? = null
     private lateinit var sp: SharedPreferences
 
+    // 热路径内存缓存：避免每次按键/渲染都穿进 EncryptedSharedPreferences 解密和 JSON 解析
+    @Volatile private var cachedProviders: List<Provider>? = null
+    @Volatile private var cachedActiveId: String? = null
+    @Volatile private var cachedPredictEnabled: Boolean? = null
+    @Volatile private var cachedPredictCount: Int? = null
+    @Volatile private var cachedSmartCompose: Boolean? = null
+    @Volatile private var cachedChineseMode: Boolean? = null
+    @Volatile private var cachedCaptureEnabled: Boolean? = null
+    @Volatile private var cachedClipPersist: Boolean? = null
+    @Volatile private var cachedKeyboardLayout: String? = null
+    @Volatile private var cachedRimeSchema: String? = null
+    @Volatile private var cachedThemeMode: String? = null
+    @Volatile private var cachedSkinId: String? = null
+    @Volatile private var cachedKeySoundEnabled: Boolean? = null
+    @Volatile private var cachedKeySoundVolume: Int? = null
+    @Volatile private var cachedKeySoundStyle: String? = null
+    @Volatile private var cachedKeyHapticEnabled: Boolean? = null
+    @Volatile private var cachedKeyHapticStrength: Int? = null
+
+    private fun invalidateCaches() {
+        cachedProviders = null
+        cachedActiveId = null
+        cachedPredictEnabled = null
+        cachedPredictCount = null
+        cachedSmartCompose = null
+        cachedChineseMode = null
+        cachedCaptureEnabled = null
+        cachedClipPersist = null
+        cachedKeyboardLayout = null
+        cachedRimeSchema = null
+        cachedThemeMode = null
+        cachedSkinId = null
+        cachedKeySoundEnabled = null
+        cachedKeySoundVolume = null
+        cachedKeySoundStyle = null
+        cachedKeyHapticEnabled = null
+        cachedKeyHapticStrength = null
+    }
+
+    private inline fun <T> getCached(read: () -> T?, write: (T) -> Unit, load: () -> T): T {
+        read()?.let { return it }
+        return synchronized(cacheLock) {
+            read() ?: load().also(write)
+        }
+    }
+
     fun init(context: Context) {
-        if (::sp.isInitialized) return
-        // 账号 Key 等敏感配置走加密存储（Keystore）；个别 ROM 失败时回退明文，不影响使用
-        sp = SecurePrefs.openWithFallback(context, NAME_ENCRYPTED, NAME)
-        if (sp.getInt(KEY_AI_SCHEMA, 0) < AI_SCHEMA) migrateAiProviders()
+        val app = context.applicationContext ?: context
+        synchronized(cacheLock) {
+            if (::sp.isInitialized && spContextRef?.get() === app) return
+            invalidateCaches()
+            // 账号 Key 等敏感配置走加密存储（Keystore）；个别 ROM 失败时回退明文，不影响使用
+            sp = SecurePrefs.openWithFallback(app, NAME_ENCRYPTED, NAME)
+            spContextRef = WeakReference(app)
+            if (sp.getInt(KEY_AI_SCHEMA, 0) < AI_SCHEMA) migrateAiProviders()
+        }
     }
 
     /**
@@ -143,45 +194,60 @@ object Prefs {
 
         // 试用通道只是兜底：内置通道一旦有了可用 Key，就切回内置（用户明确选过别的则不动）。
         if (activeId() == ID_TRIAL && list.firstOrNull { it.id == ID_BUILTIN }?.ready == true) {
-            sp.edit().putString(KEY_ACTIVE, ID_BUILTIN).apply()
+            setActiveId(ID_BUILTIN)
         }
 
         if (activeId().isBlank() || list.none { it.id == activeId() }) {
             val firstReady = list.firstOrNull { it.ready }
             val fallback = firstReady?.id ?: ID_BUILTIN
-            sp.edit().putString(KEY_ACTIVE, fallback).apply()
+            setActiveId(fallback)
         }
-        sp.edit().putInt(KEY_AI_SCHEMA, AI_SCHEMA).putBoolean(KEY_SEEDED, true).apply()
+        sp.edit().putInt(KEY_AI_SCHEMA, AI_SCHEMA).apply()
     }
 
-    fun providers(): List<Provider> {
-        val raw = sp.getString(KEY_PROVIDERS, "[]") ?: "[]"
-        return runCatching {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).map { Provider.fromJson(arr.getJSONObject(it)) }
-        }.getOrDefault(emptyList())
-    }
+    fun providers(): List<Provider> = getCached(
+        read = { cachedProviders },
+        write = { cachedProviders = it },
+        load = {
+            val raw = sp.getString(KEY_PROVIDERS, "[]") ?: "[]"
+            runCatching {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).map { Provider.fromJson(arr.getJSONObject(it)) }
+            }.getOrDefault(emptyList())
+        }
+    )
 
     fun saveProviders(list: List<Provider>) {
+        val snapshot = list.toList()
         val arr = JSONArray()
-        list.forEach { arr.put(it.toJson()) }
-        sp.edit().putString(KEY_PROVIDERS, arr.toString()).apply()
-        if (list.none { it.id == activeId() }) {
-            val next = list.firstOrNull { it.ready } ?: list.firstOrNull()
-            sp.edit().putString(KEY_ACTIVE, next?.id.orEmpty()).apply()
+        snapshot.forEach { arr.put(it.toJson()) }
+        synchronized(cacheLock) {
+            val ed = sp.edit().putString(KEY_PROVIDERS, arr.toString())
+            val curActive = cachedActiveId ?: (sp.getString(KEY_ACTIVE, "") ?: "")
+            if (snapshot.none { it.id == curActive }) {
+                val nextId = (snapshot.firstOrNull { it.ready } ?: snapshot.firstOrNull())?.id.orEmpty()
+                ed.putString(KEY_ACTIVE, nextId)
+                cachedActiveId = nextId
+            }
+            ed.apply()
+            cachedProviders = snapshot
         }
     }
 
     fun upsertProvider(provider: Provider) {
-        val list = providers().toMutableList()
-        val idx = list.indexOfFirst { it.id == provider.id }
-        if (idx >= 0) list[idx] = provider else list.add(provider)
-        saveProviders(list)
+        synchronized(cacheLock) {
+            val list = providers().toMutableList()
+            val idx = list.indexOfFirst { it.id == provider.id }
+            if (idx >= 0) list[idx] = provider else list.add(provider)
+            saveProviders(list)
+        }
     }
 
     fun removeProvider(id: String) {
-        val list = providers().filterNot { it.id == id }
-        saveProviders(list)
+        synchronized(cacheLock) {
+            val list = providers().filterNot { it.id == id }
+            saveProviders(list)
+        }
     }
 
     fun providerById(id: String): Provider? = providers().firstOrNull { it.id == id }
@@ -189,9 +255,18 @@ object Prefs {
     fun providerOfType(type: ProviderType): Provider? =
         providers().firstOrNull { it.type == type }
 
-    fun activeId(): String = sp.getString(KEY_ACTIVE, "") ?: ""
+    fun activeId(): String = getCached(
+        read = { cachedActiveId },
+        write = { cachedActiveId = it },
+        load = { sp.getString(KEY_ACTIVE, "") ?: "" }
+    )
 
-    fun setActiveId(id: String) = sp.edit().putString(KEY_ACTIVE, id).apply()
+    fun setActiveId(id: String) {
+        synchronized(cacheLock) {
+            sp.edit().putString(KEY_ACTIVE, id).apply()
+            cachedActiveId = id
+        }
+    }
 
     /**
      * 当前用于请求的账号：优先用户选中且可用的，其次任意可用账号，
@@ -199,14 +274,12 @@ object Prefs {
      */
     fun activeProvider(): Provider? {
         val list = providers()
-        val active = list.firstOrNull { it.id == activeId() }
+        val id = activeId()
+        val active = list.firstOrNull { it.id == id }
         return active?.takeIf { it.ready }
             ?: list.firstOrNull { it.ready }
             ?: active
     }
-
-    /** 已配置完整、可以真正发请求的账号。 */
-    fun readyProviders(): List<Provider> = providers().filter { it.ready }
 
     /**
      * 语音转写用的账号：优先当前账号（前提是它配了语音模型），
@@ -307,8 +380,11 @@ object Prefs {
 
     /** 剪贴板历史是否加密落盘（默认关：退出即清）。开了才能在重启后接着用。 */
     var clipPersist: Boolean
-        get() = sp.getBoolean("clip_persist", false)
-        set(v) = sp.edit().putBoolean("clip_persist", v).apply()
+        get() = getCached({ cachedClipPersist }, { cachedClipPersist = it }) { sp.getBoolean("clip_persist", false) }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean("clip_persist", v).apply()
+            cachedClipPersist = v
+        }
 
     /** 剪贴板历史的加密 JSON（存进加密 SharedPreferences）。 */
     var clipHistoryRaw: String
@@ -351,8 +427,11 @@ object Prefs {
         set(v) = sp.edit().putBoolean(KEY_AUTO, v).apply()
 
     var captureEnabled: Boolean
-        get() = sp.getBoolean(KEY_CAPTURE, true)
-        set(v) = sp.edit().putBoolean(KEY_CAPTURE, v).apply()
+        get() = getCached({ cachedCaptureEnabled }, { cachedCaptureEnabled = it }) { sp.getBoolean(KEY_CAPTURE, true) }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean(KEY_CAPTURE, v).apply()
+            cachedCaptureEnabled = v
+        }
 
     var suggestCount: Int
         get() = sp.getInt(KEY_COUNT, 3).coerceIn(1, 5)
@@ -364,21 +443,31 @@ object Prefs {
 
     /** 上屏后联想开关。 */
     var predictEnabled: Boolean
-        get() = sp.getBoolean(KEY_PREDICT, true)
-        set(v) = sp.edit().putBoolean(KEY_PREDICT, v).apply()
+        get() = getCached({ cachedPredictEnabled }, { cachedPredictEnabled = it }) { sp.getBoolean(KEY_PREDICT, true) }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean(KEY_PREDICT, v).apply()
+            cachedPredictEnabled = v
+        }
 
     /** 联想候选条数。 */
     var predictCount: Int
-        get() = sp.getInt(KEY_PREDICT_COUNT, 6).coerceIn(3, 6)
-        set(v) = sp.edit().putInt(KEY_PREDICT_COUNT, v).apply()
+        get() = getCached({ cachedPredictCount }, { cachedPredictCount = it }) { sp.getInt(KEY_PREDICT_COUNT, 6).coerceIn(3, 6) }
+        set(v) = synchronized(cacheLock) {
+            val nv = v.coerceIn(3, 6)
+            sp.edit().putInt(KEY_PREDICT_COUNT, nv).apply()
+            cachedPredictCount = nv
+        }
 
     /**
      * AI 边打边补全：打拼音时停一下就让 AI 接一句，作为候选行最左边一格。
      * 默认关——它每次停顿都会发一次请求，属于要花钱的能力，让用户自己开。
      */
     var smartCompose: Boolean
-        get() = sp.getBoolean(KEY_SMART, false)
-        set(v) = sp.edit().putBoolean(KEY_SMART, v).apply()
+        get() = getCached({ cachedSmartCompose }, { cachedSmartCompose = it }) { sp.getBoolean(KEY_SMART, false) }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean(KEY_SMART, v).apply()
+            cachedSmartCompose = v
+        }
 
     /**
      * 符号页「最近使用」的那一屏：最近上过屏的符号，最新的在前，最多 30 个。
@@ -402,13 +491,21 @@ object Prefs {
 
     /** 中文模式（关掉就是纯英文直通，不经过 Rime）。 */
     var chineseMode: Boolean
-        get() = sp.getBoolean(KEY_CHINESE, true)
-        set(v) = sp.edit().putBoolean(KEY_CHINESE, v).apply()
+        get() = getCached({ cachedChineseMode }, { cachedChineseMode = it }) { sp.getBoolean(KEY_CHINESE, true) }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean(KEY_CHINESE, v).apply()
+            cachedChineseMode = v
+        }
 
     /** 当前输入方案 schema_id：luna_pinyin / double_pinyin_flypy / wubi86 ... */
     var rimeSchema: String
-        get() = sp.getString(KEY_RIME_SCHEMA, DEFAULT_SCHEMA) ?: DEFAULT_SCHEMA
-        set(v) = sp.edit().putString(KEY_RIME_SCHEMA, v).apply()
+        get() = getCached({ cachedRimeSchema }, { cachedRimeSchema = it }) {
+            sp.getString(KEY_RIME_SCHEMA, DEFAULT_SCHEMA) ?: DEFAULT_SCHEMA
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putString(KEY_RIME_SCHEMA, v).apply()
+            cachedRimeSchema = v
+        }
 
     /** 词库解压版本，升级 assets 时递增。 */
     var rimeAssetVersion: Int
@@ -417,43 +514,85 @@ object Prefs {
 
     /** 明暗模式：auto（跟随系统）/ light / dark。 */
     var themeMode: String
-        get() = sp.getString(KEY_THEME_MODE, THEME_AUTO) ?: THEME_AUTO
-        set(v) = sp.edit().putString(KEY_THEME_MODE, v).apply()
+        get() = getCached({ cachedThemeMode }, { cachedThemeMode = it }) {
+            sp.getString(KEY_THEME_MODE, THEME_AUTO) ?: THEME_AUTO
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putString(KEY_THEME_MODE, v).apply()
+            cachedThemeMode = v
+        }
 
     /** 键盘皮肤 id，见 Skins.ALL；老用户默认 default，视觉与升级前一致。 */
     var skinId: String
-        get() = sp.getString(KEY_SKIN_ID, "default") ?: "default"
-        set(v) = sp.edit().putString(KEY_SKIN_ID, v).apply()
+        get() = getCached({ cachedSkinId }, { cachedSkinId = it }) {
+            sp.getString(KEY_SKIN_ID, "default") ?: "default"
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putString(KEY_SKIN_ID, v).apply()
+            cachedSkinId = v
+        }
 
     /** 按键音开关。默认开，敲起来才有反馈。 */
     var keySoundEnabled: Boolean
-        get() = sp.getBoolean("key_sound_enabled", true)
-        set(v) = sp.edit().putBoolean("key_sound_enabled", v).apply()
+        get() = getCached({ cachedKeySoundEnabled }, { cachedKeySoundEnabled = it }) {
+            sp.getBoolean("key_sound_enabled", true)
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean("key_sound_enabled", v).apply()
+            cachedKeySoundEnabled = v
+        }
 
     /** 按键音强度，0..100。存百分比而不是 0..1 浮点，方便 UI 直接当刻度用。 */
     var keySoundVolume: Int
-        get() = sp.getInt("key_sound_volume", 60).coerceIn(0, 100)
-        set(v) = sp.edit().putInt("key_sound_volume", v.coerceIn(0, 100)).apply()
+        get() = getCached({ cachedKeySoundVolume }, { cachedKeySoundVolume = it }) {
+            sp.getInt("key_sound_volume", 60).coerceIn(0, 100)
+        }
+        set(v) = synchronized(cacheLock) {
+            val nv = v.coerceIn(0, 100)
+            sp.edit().putInt("key_sound_volume", nv).apply()
+            cachedKeySoundVolume = nv
+        }
 
     /** 按键音色 id，见 KeySounds.ALL。默认沿用原来的轻脆「嗒」声，老用户无感升级。 */
     var keySoundStyle: String
-        get() = sp.getString("key_sound_style", "default") ?: "default"
-        set(v) = sp.edit().putString("key_sound_style", v).apply()
+        get() = getCached({ cachedKeySoundStyle }, { cachedKeySoundStyle = it }) {
+            sp.getString("key_sound_style", "default") ?: "default"
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putString("key_sound_style", v).apply()
+            cachedKeySoundStyle = v
+        }
 
     /** 按键震动开关。 */
     var keyHapticEnabled: Boolean
-        get() = sp.getBoolean("key_haptic_enabled", true)
-        set(v) = sp.edit().putBoolean("key_haptic_enabled", v).apply()
+        get() = getCached({ cachedKeyHapticEnabled }, { cachedKeyHapticEnabled = it }) {
+            sp.getBoolean("key_haptic_enabled", true)
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putBoolean("key_haptic_enabled", v).apply()
+            cachedKeyHapticEnabled = v
+        }
 
     /** 震动强度，0..100，映射到振幅与时长。 */
     var keyHapticStrength: Int
-        get() = sp.getInt("key_haptic_strength", 45).coerceIn(0, 100)
-        set(v) = sp.edit().putInt("key_haptic_strength", v.coerceIn(0, 100)).apply()
+        get() = getCached({ cachedKeyHapticStrength }, { cachedKeyHapticStrength = it }) {
+            sp.getInt("key_haptic_strength", 45).coerceIn(0, 100)
+        }
+        set(v) = synchronized(cacheLock) {
+            val nv = v.coerceIn(0, 100)
+            sp.edit().putInt("key_haptic_strength", nv).apply()
+            cachedKeyHapticStrength = nv
+        }
 
     /** 键盘布局：qwerty / t9（拼音九宫格）/ t9_wubi（五笔九宫格）。 */
     var keyboardLayout: String
-        get() = sp.getString(KEY_LAYOUT, LAYOUT_QWERTY) ?: LAYOUT_QWERTY
-        set(v) = sp.edit().putString(KEY_LAYOUT, v).apply()
+        get() = getCached({ cachedKeyboardLayout }, { cachedKeyboardLayout = it }) {
+            sp.getString(KEY_LAYOUT, LAYOUT_QWERTY) ?: LAYOUT_QWERTY
+        }
+        set(v) = synchronized(cacheLock) {
+            sp.edit().putString(KEY_LAYOUT, v).apply()
+            cachedKeyboardLayout = v
+        }
 
     /** 切到九宫格前的全键盘方案，切回来时恢复。 */
     var schemaBeforeT9: String
@@ -557,6 +696,40 @@ object Prefs {
     var updatePendingApk: String
         get() = sp.getString("update_pending_apk", "") ?: ""
         set(v) { sp.edit().putString("update_pending_apk", v).commit() }
+
+    /** 原子写入下载任务元数据，避免多次同步 commit 阻塞或留下半截状态。 */
+    fun setUpdateDownloadState(
+        id: Long,
+        url: String,
+        version: String,
+        sha: String,
+        size: Long
+    ) {
+        sp.edit()
+            .putLong("update_download_id", id)
+            .putString("update_download_url", url)
+            .putString("update_download_version", version)
+            .putString("update_download_sha", sha)
+            .putLong("update_download_size", size)
+            .commit()
+    }
+
+    /** 清理下载任务状态（保留版本号供提示/通知文案使用）。 */
+    fun clearUpdateDownloadState(clearUrl: Boolean = true, clearSha: Boolean = false) {
+        val ed = sp.edit().putLong("update_download_id", -1L)
+        if (clearUrl) ed.putString("update_download_url", "")
+        if (clearSha) ed.putString("update_download_sha", "")
+        ed.commit()
+    }
+
+    /** 校验通过后原子记录待安装 APK 并清理进行中任务指针。 */
+    fun setUpdateReady(apkPath: String) {
+        sp.edit()
+            .putLong("update_download_id", -1L)
+            .putString("update_download_url", "")
+            .putString("update_pending_apk", apkPath)
+            .commit()
+    }
 
     // endregion
 }

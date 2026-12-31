@@ -1,6 +1,7 @@
 package com.aiime.keyboard
 
 import java.io.File
+import java.util.Locale
 
 /**
  * 按键链路耗时打点（仅 debug 包）。
@@ -15,30 +16,39 @@ object Perf {
 
     private const val CAP = 400
 
+    private val lock = Any()
     private val samples = HashMap<String, MutableList<Long>>()
 
     fun mark(name: String, sinceNanos: Long) {
         if (!BuildConfig.DEBUG) return
         val ms = (System.nanoTime() - sinceNanos) / 1_000_000.0
-        samples.getOrPut(name) { ArrayList() }.let { list ->
-            if (list.size >= CAP) list.removeAt(0)
-            list.add((ms * 10).toLong())   // 存 0.1ms 单位，省内存
+        synchronized(lock) {
+            samples.getOrPut(name) { ArrayList() }.let { list ->
+                if (list.size >= CAP) list.removeAt(0)
+                list.add((ms * 10).toLong())   // 存 0.1ms 单位，省内存
+            }
         }
     }
 
     fun reset() {
-        samples.clear()
+        synchronized(lock) {
+            samples.clear()
+        }
     }
 
     fun report(): String {
-        if (samples.isEmpty()) return "perf: no samples"
+        val snapshot = synchronized(lock) {
+            if (samples.isEmpty()) return "perf: no samples"
+            samples.mapValues { it.value.toLongArray() }
+        }
         val sb = StringBuilder("perf (ms) 每次按键的各段耗时\n")
-        sb.append(String.format("%-14s %5s %8s %8s %8s %8s%n", "stage", "n", "avg", "p50", "p90", "max"))
-        samples.forEach { (name, list) ->
-            val v = list.map { it / 10.0 }.sorted()
+        sb.append(String.format(Locale.ROOT, "%-14s %5s %8s %8s %8s %8s%n", "stage", "n", "avg", "p50", "p90", "max"))
+        snapshot.forEach { (name, arr) ->
+            val v = arr.map { it / 10.0 }.sorted()
             val avg = v.average()
             sb.append(
                 String.format(
+                    Locale.ROOT,
                     "%-14s %5d %8.2f %8.2f %8.2f %8.2f%n",
                     name, v.size, avg,
                     v[(v.size * 50) / 100], v[(v.size * 90) / 100], v.last()

@@ -21,12 +21,39 @@ object VoiceText {
         "省略号" to "……"
     )
 
-    /** 去掉表情：语音识别偶尔把屏幕上的 emoji 也读进来 */
-    fun stripEmoji(s: String): String =
-        s.replace(
-            Regex("[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\u2600-\\u27BF\\uFE00-\\uFE0F\\u200D\\u20E3]"),
-            ""
-        ).replace(Regex("[ \t]{2,}"), " ").trim()
+    /** 去掉表情：按 Unicode 码点过滤（避免 JVM 正则把代理对解码成补充平面后匹配不到），同时保留扩展区汉字。 */
+    fun stripEmoji(s: String): String {
+        val sb = StringBuilder(s.length)
+        var i = 0
+        var prevSpace = false
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            i += Character.charCount(cp)
+            if (isEmojiCodePoint(cp)) continue
+            if (cp == ' '.code || cp == '\t'.code) {
+                if (sb.isNotEmpty() && !prevSpace) {
+                    sb.append(' ')
+                    prevSpace = true
+                }
+            } else {
+                sb.appendCodePoint(cp)
+                prevSpace = false
+            }
+        }
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+            sb.setLength(sb.length - 1)
+        }
+        return sb.toString()
+    }
+
+    private fun isEmojiCodePoint(cp: Int): Boolean =
+        cp in 0x1F000..0x1FBFF || // 表情、符号、国旗、麻将、补充象形文字等
+            cp in 0xE0020..0xE007F || // 地区旗帜 Tag 序列
+            cp in 0x2600..0x27BF || // 杂项符号与装饰符
+            cp in 0xFE00..0xFE0F || // 变体选择符
+            cp in 0xD800..0xDFFF || // 孤立代理项
+            cp == 0x200D || // ZWJ 连接符
+            cp == 0x20E3 // 键帽组合符
 
     /** 去掉「嗯、啊、呃」等口头禅：句首和句中带标点的都删，避免留下双标点 */
     fun stripFillers(s: String): String {
