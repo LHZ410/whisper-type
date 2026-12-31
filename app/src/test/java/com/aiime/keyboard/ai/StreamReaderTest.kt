@@ -135,4 +135,75 @@ class StreamReaderTest {
         assertEquals("  好的  ", reader.content())
         assertEquals("好的", reader.answer())
     }
+
+    @Test
+    fun `显式 JSON null 不会输出字面量 null`() {
+        val reader = StreamReader(inlineThink = false)
+        assertEquals(SseStep.SKIP, reader.feed(frame(JSONObject().put("content", JSONObject.NULL))))
+        assertEquals(SseStep.SKIP, reader.feed(frame(JSONObject().put("reasoning_content", JSONObject.NULL))))
+        assertEquals(
+            SseStep.SKIP,
+            reader.feed(
+                frame(
+                    JSONObject()
+                        .put("content", JSONObject.NULL)
+                        .put("reasoning_content", JSONObject.NULL)
+                        .put("reasoning", JSONObject.NULL)
+                )
+            )
+        )
+        assertEquals("", reader.content())
+        assertEquals("", reader.thinking())
+        assertEquals("", reader.answer())
+
+        // null 与正常增量混排时，只有正常文本进入结果
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("你好")))
+        assertEquals(SseStep.SKIP, reader.feed(frame(JSONObject().put("content", JSONObject.NULL))))
+        assertEquals("你好", reader.answer())
+    }
+
+    @Test
+    fun `reasoning_content 为 null 时回退到 reasoning 别名`() {
+        val reader = StreamReader(inlineThink = false)
+        val delta = JSONObject()
+            .put("reasoning_content", JSONObject.NULL)
+            .put("reasoning", "回退思考")
+        assertEquals(SseStep.DELTA, reader.feed(frame(delta)))
+        assertEquals("回退思考", reader.thinking())
+        assertEquals("", reader.content())
+    }
+
+    @Test
+    fun `inlineThink 多帧流式切分跨帧前缀与分隔符`() {
+        val reader = StreamReader(inlineThink = true)
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("思")))
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("考：")))
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("先看")))
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("上下文")))
+        assertEquals("", reader.thinking())
+
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame(nl + "答")))
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("案：")))
+        assertEquals("先看上下文", reader.thinking())
+        assertEquals("", reader.content())
+
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("好的，")))
+        assertEquals(SseStep.DELTA, reader.feed(contentFrame("没问题")))
+        assertEquals("先看上下文", reader.thinking())
+        assertEquals("好的，没问题", reader.content())
+        assertEquals("先看上下文" to "好的，没问题", reader.snapshot())
+        assertEquals("好的，没问题", reader.answer())
+    }
+
+    @Test
+    fun `inlineThink 支持半角冒号与思路前缀多帧流`() {
+        val reader = StreamReader(inlineThink = true)
+        reader.feed(contentFrame("思路:先分析"))
+        reader.feed(contentFrame("问题" + nl))
+        reader.feed(contentFrame("答案:"))
+        reader.feed(contentFrame("直接回复"))
+        assertEquals("先分析问题", reader.thinking())
+        assertEquals("直接回复", reader.answer())
+        assertEquals("先分析问题" to "直接回复", reader.snapshot())
+    }
 }

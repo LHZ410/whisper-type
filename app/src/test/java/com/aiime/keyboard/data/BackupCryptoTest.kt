@@ -73,4 +73,27 @@ class BackupCryptoTest {
             String(BackupCrypto.decode(text, "轻语备份密码"), Charsets.UTF_8)
         )
     }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `缺少完整 16 字节 GCM tag 时明确拒绝`() {
+        // 16(salt) + 12(iv) + 8(不足 16 字节 tag) = 36
+        BackupCrypto.open(ByteArray(36), "abc123456")
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `仅有头部与 16 字节 tag 无密文正文时明确拒绝`() {
+        // 16(salt) + 12(iv) + 16(tag) = 44，契约要求 > 44
+        BackupCrypto.open(ByteArray(44), "abc123456")
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun `空密文直接拒绝`() {
+        BackupCrypto.open(ByteArray(0), "abc123456")
+    }
+
+    @Test(expected = AEADBadTagException::class)
+    fun `open 密码错误抛 AEADBadTagException`() {
+        val bytes = BackupCrypto.seal(plain, "correct-password")
+        BackupCrypto.open(bytes, "wrong-password")
+    }
 }
